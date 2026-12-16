@@ -15,6 +15,7 @@ import type { SkillsSiderSettings } from "./components/skills-dialog"
 import { openUrl, resolveLinkToOpen } from "./open-link"
 import {
   backfillLoadedSkills,
+  extractInvokingSkillIDs,
   extractSkillLoadState,
   estimateSkillTokens,
   formatTokenCount,
@@ -26,6 +27,7 @@ import {
 } from "./skill-data"
 
 const EMPTY_LOADED_SKILLS = new Set<string>()
+const EMPTY_INVOKING_SKILLS = new Set<string>()
 
 // shortcut: runtime imports of @opencode/plugin/tui or @opencode/client/solid load
 // @opencode/schema against the host binary's embedded effect, which broke on the
@@ -209,7 +211,7 @@ export default definePlugin({
   setup(ctx) {
     // Keep collapse per-terminal. Old in-memory settings seed the durable store on reload.
     const [ui, mutateUI] = ctx.storage.memory<Omit<SkillsSiderSettings, "token"> & { token: SkillsSiderSettings["token"] | "metadata" | "instructions"; collapsed: boolean; displayMode?: SkillDisplayMode }>("prefs", {
-      initial: { collapsed: false, switch: "on", scope: "model", preview: "left-click", mention: "right-click", token: "off", state: "on" },
+      initial: { collapsed: true, switch: "on", scope: "model", preview: "left-click", mention: "right-click", token: "off", state: "on" },
     })
     const normalizeSettings = (value: Omit<typeof ui, "collapsed">): SkillsSiderSettings => ({
       switch: value.switch ?? "on",
@@ -241,6 +243,7 @@ export default definePlugin({
     }
 
     const [loadedBySession, setLoadedBySession] = createSignal(new Map<string, Set<string>>())
+    const [invokingBySession, setInvokingBySession] = createSignal(new Map<string, Set<string>>())
     const [fileSamples, setFileSamples] = createSignal(new Map<string, readonly string[] | undefined>())
     const sampling = new Map<string, AbortController>()
     const backfilled = new Set<string>()
@@ -292,6 +295,27 @@ export default definePlugin({
 
         const next = new Map(current)
         next.set(sessionID, new Set(loaded).add(skillID))
+        return next
+      })
+    }
+
+    const applyInvoking = (sessionID: string, invoking: Set<string>) => {
+      if (disposed || deletedSessions.has(sessionID)) return
+      setInvokingBySession((current) => {
+        const previous = current.get(sessionID)
+        if (previous && previous.size === invoking.size && [...invoking].every((id) => previous.has(id))) return current
+        const next = new Map(current)
+        if (invoking.size === 0) next.delete(sessionID)
+        else next.set(sessionID, invoking)
+        return next
+      })
+    }
+
+    const resetInvoking = (sessionID: string) => {
+      setInvokingBySession((current) => {
+        if (!current.has(sessionID)) return current
+        const next = new Map(current)
+        next.delete(sessionID)
         return next
       })
     }
@@ -448,6 +472,7 @@ export default definePlugin({
       const sessionID = event.data.sessionID
       deletedSessions.add(sessionID)
       resetLoaded(sessionID)
+      resetInvoking(sessionID)
       compactionBySession.delete(sessionID)
     })
 
@@ -609,7 +634,9 @@ export default definePlugin({
         // Slot renders run once, untracked. Effects follow its reactive Session
         // input and the message window instead of relying on claim re-renders.
         createEffect(() => {
-          applyLoads(input.sessionID, extractSkillLoadState(ctx.data.session.message.list(input.sessionID)))
+          const messages = ctx.data.session.message.list(input.sessionID)
+          applyLoads(input.sessionID, extractSkillLoadState(messages))
+          applyInvoking(input.sessionID, extractInvokingSkillIDs(messages))
           ensureBackfill(input.sessionID)
         })
 
@@ -623,6 +650,7 @@ export default definePlugin({
             tokenMode={() => settings().token}
             emptyMessage={() => panel().emptyMessage}
             loadedIDs={() => loadedBySession().get(input.sessionID) ?? EMPTY_LOADED_SKILLS}
+            invokingIDs={() => invokingBySession().get(input.sessionID) ?? EMPTY_INVOKING_SKILLS}
             theme={() => ctx.theme}
             themeMode={() => ctx.themeMode}
             collapsed={() => ui.collapsed}

@@ -28,6 +28,7 @@ const white = RGBA.fromHex("#ffffff")
 const makeContext = (overrides: {
   storage?: Record<string, unknown>
   prefs?: Record<string, unknown>
+  useProductionCollapsed?: boolean
   messages?: (sessionID: string) => unknown[]
   skills?: (location?: any) => unknown[]
   skillSync?: (location: any) => Promise<void>
@@ -78,7 +79,11 @@ const makeContext = (overrides: {
         return [state, async (mutation: (draft: object) => void) => { setState(produce(mutation)) }]
       },
       memory: (_key: string, options: { initial: object }) => {
-        const [state, setState] = createStore({ ...options.initial, ...overrides.prefs })
+        const [state, setState] = createStore({
+          ...options.initial,
+          ...(overrides.useProductionCollapsed ? {} : { collapsed: false }),
+          ...overrides.prefs,
+        })
         return [state, (mutation: (draft: object) => void) => setState(produce(mutation))]
       },
       ...overrides.storage,
@@ -1964,9 +1969,14 @@ test("successful hidden loads retain one highlighted row per loaded ID, even aft
   Object.assign(context.theme.background.action.primary, { focused: purple })
   context.theme.text.muted = RGBA.fromHex("#8b949e")
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) => frame.includes("• visible") && frame.includes("• loaded"))
+    await view.waitForFrame((frame) => frame.includes("• loaded") && frame.includes("2 more"))
     await Bun.sleep(0) // Allow the history backfill to settle too.
     await view.flush()
+    const moreRow = view.captureCharFrame().split("\n").findIndex((line) => line.includes("2 more"))
+    const more = view.renderer.root.findDescendantById("skills-panel.more")!
+    if (moreRow !== more.y) throw new Error("more row mismatch " + moreRow + " " + more.y)
+    await view.mockMouse.click(4, moreRow)
+    await view.waitForFrame((next) => next.includes("no-description") && next.includes("• visible"))
     const frame = view.captureCharFrame()
     const highlightedRows = () => view.captureSpans().lines.slice(1)
       .filter((line) => line.spans.some((span) => span.text.includes("•") && span.fg.equals(purple)))
@@ -2013,7 +2023,7 @@ test("successful hidden loads retain one highlighted row per loaded ID, even aft
     expect(highlightedRows().length).toBe(1)
     expect(mutedRows().length).toBe(0)
     expect(view.captureCharFrame()).not.toContain(" tok")
-  })
+  }, { width: 60, height: 16 })
 })
 
 test.each(["tool", "attachment", "direct"])("hidden skills appear only after a successful %s load and still support read-only previews", async (source) => {
@@ -2568,6 +2578,9 @@ test("loaded hidden skills are pinned; unloaded hidden rows and token values sta
       expect(row.filter((span) => span.text.includes("tok")).every((span) => span.fg.equals(muted()))).toBe(true)
     }
     await view.waitForFrame((frame) => frame.includes("Skills (2 loaded · 6 registered)"))
+    const more = view.renderer.root.findDescendantById("skills-panel.more")!
+    await view.mockMouse.click(more.x + 1, more.y)
+    await view.waitForFrame((frame) => !frame.includes("1 more"))
     expect(order()).toEqual(["loaded", "manual", "visible", "shared", "denied", "missing"])
     for (const id of ["denied", "missing"]) expect(spans(id).every((span) => span.fg.equals(muted()))).toBe(true)
     expectManualHighlight()
@@ -3155,4 +3168,105 @@ test.each(["left-click", "middle-click", "right-click", "off"] as const)("sideba
     expect(host.submits()).toBe(0)
     expect(JSON.stringify(skills)).toBe(before)
   })
+})
+
+
+test("new terminals start collapsed and show only five skills until expanded", async () => {
+  const ids = ["skilla", "skillb", "skillc", "skilld", "skille", "skillf", "skillg", "skillh"]
+  const skills = ids.map((id) => ({ id, name: id, description: id, content: "# " + id }))
+  const context = makeContext({ useProductionCollapsed: true, skills: () => skills })
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes("▶ Skills"))
+    expect(view.captureCharFrame()).not.toContain("skilla")
+  }, { width: 60, height: 16 })
+
+  const expanded = makeContext({ skills: () => skills })
+  await withPanel(expanded, async (view) => {
+    await view.waitForFrame((frame) => frame.includes("skilla") && frame.includes("3 more"))
+    let frame = view.captureCharFrame()
+    for (const id of ids.slice(0, 5)) expect(frame).toContain(id)
+    for (const id of ids.slice(5)) expect(frame).not.toContain(id)
+    expect(frame).toContain("▸ 3 more")
+
+    const more = view.renderer.root.findDescendantById("skills-panel.more")!
+    await view.mockMouse.click(more.x + 1, more.y)
+    await view.waitForFrame((next) => next.includes("skillh") && next.includes("Show less"))
+    frame = view.captureCharFrame()
+    for (const id of ids) expect(frame).toContain(id)
+    expect(frame).toContain("▾ Show less")
+    expect(frame.indexOf("skilla")).toBeLessThan(frame.indexOf("skillh"))
+
+    await view.mockMouse.click(more.x + 1, more.y, 2)
+    await view.waitForFrame((next) => !next.includes("skillh") && next.includes("3 more"))
+    frame = view.captureCharFrame()
+    expect(frame).toContain("▸ 3 more")
+
+    // Other buttons keep the old no-op behavior.
+    await view.mockMouse.click(more.x + 1, more.y, 1)
+    await view.flush()
+    expect(view.captureCharFrame()).toContain("▸ 3 more")
+  }, { width: 60, height: 16 })
+})
+
+test("the currently invoked skill shows the spinner indicator and stays at the top", async () => {
+  const [messageRevision, setMessageRevision] = createSignal(0)
+  const messages: any[] = [
+    {
+      id: "msg_running",
+      type: "assistant",
+      content: [{
+        type: "tool",
+        id: "call_1",
+        name: "skill",
+        state: { status: "running", input: { id: "skillh" }, metadata: {} },
+      }],
+    },
+  ]
+  const ids = ["skilla", "skillb", "skillc", "skilld", "skille", "skillf", "skillg", "skillh"]
+  const skills = ids.map((id) => ({ id, name: id, description: id, content: "# " + id }))
+  const context = makeContext({
+    skills: () => skills,
+    messages: () => { messageRevision(); return messages },
+  })
+  const frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+  const spinnerRow = (frame: string, id: string) => {
+    const row = frame.split("\n").find((line) => line.trim().endsWith(" " + id))
+    expect(row).toBeDefined()
+    const trimmed = row!.trim()
+    expect(trimmed.length).toBe(id.length + 2)
+    expect(frames).toContain(trimmed[0])
+    expect(trimmed[1]).toBe(" ")
+  }
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes("skillh") && frame.includes("3 more"))
+    let frame = view.captureCharFrame()
+    // Active skill sorts before loaded/alphabetical rows and takes one of the five slots.
+    const lines = frame.split("\n").filter((line) => line.trim().length > 0)
+    expect(lines[1].trim().endsWith(" skillh")).toBe(true)
+    spinnerRow(frame, "skillh")
+    expect(frame).not.toContain("skille")
+    expect(frame).not.toContain("skillf")
+    expect(frame).not.toContain("skillg")
+
+    messages[0] = {
+      id: "msg_done",
+      type: "assistant",
+      content: [{
+        type: "tool",
+        id: "call_1",
+        name: "skill",
+        state: {
+          status: "completed",
+          input: { id: "skillh" },
+          content: [{ type: "text", text: '<skill_content name="skillh">\n# Skillh' }],
+        },
+      }],
+    }
+    setMessageRevision(1)
+    await view.waitForFrame((next) => next.includes("1 loaded") && next.includes("• skillh"))
+    frame = view.captureCharFrame()
+    const thetaRow = frame.split("\n").find((line) => line.trim().endsWith(" skillh"))!
+    expect(thetaRow).toContain("• skillh")
+    expect(frames.split("").some((glyph) => thetaRow.includes(glyph + " skillh"))).toBe(false)
+  }, { width: 60, height: 16 })
 })

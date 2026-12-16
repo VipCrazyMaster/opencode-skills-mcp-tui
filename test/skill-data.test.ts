@@ -3,6 +3,8 @@ import {
   backfillLoadedSkills,
   extractSkillLoadState,
   extractMessageSkillLoads,
+  extractInvokingSkillIDs,
+  extractMessageInvokingSkills,
   estimateTokens,
   estimateSkillTokens,
   estimateSkillListingTotal,
@@ -523,4 +525,56 @@ test("backfill failures propagate so the caller can retry", async () => {
     client: { message: { list: async () => { throw new Error("offline") } } },
   } as unknown as Plugin.Context
   await expect(backfillLoadedSkills(context, "session-1")).rejects.toThrow("offline")
+})
+
+
+test("extracts active skill IDs from streaming and running skill tool calls", () => {
+  const running = assistantWithTools([{
+    type: "tool", name: "skill", state: { status: "running", input: { id: "active" }, metadata: {} },
+  }])
+  const streamingComplete = assistantWithTools([{
+    type: "tool", name: "skill", state: { status: "streaming", input: '{"id": "streamed"' },
+  }])
+  const streamingEscaped = assistantWithTools([{
+    type: "tool", name: "skill", state: { status: "streaming", input: '{"id": "say \\"hello\\""}' },
+  }])
+  const streamingPartial = assistantWithTools([{
+    type: "tool", name: "skill", state: { status: "streaming", input: '{"id": "act' },
+  }])
+  const completed = assistantWithTools([{
+    type: "tool", name: "skill", state: {
+      status: "completed", input: { id: "done" },
+      content: [{ type: "text", text: '<skill_content name="done">\n# Done' }],
+    },
+  }])
+
+  expect(extractMessageInvokingSkills(running)).toEqual(["active"])
+  expect(extractMessageInvokingSkills(streamingComplete)).toEqual(["streamed"])
+  expect(extractMessageInvokingSkills(streamingEscaped)).toEqual(['say "hello"'])
+  expect(extractMessageInvokingSkills(streamingPartial)).toEqual([])
+  expect(extractMessageInvokingSkills(completed)).toEqual([])
+  expect(extractMessageInvokingSkills({ type: "skill", skill: "direct", name: "direct" })).toEqual([])
+})
+
+test("collects active skill IDs from the latest assistant message and sorts active rows first", () => {
+  const messages = [
+    assistantWithTools([{ type: "tool", name: "skill", state: { status: "running", input: { id: "stale" } } }]),
+    { type: "user", text: "next turn" },
+    assistantWithTools([
+      { type: "tool", name: "skill", state: { status: "running", input: { id: "zeta" } } },
+      { type: "tool", name: "skill", state: { status: "streaming", input: '{"id":"alpha"}' } },
+    ]),
+  ]
+  expect([...extractInvokingSkillIDs(messages)].sort()).toEqual(["alpha", "zeta"])
+  expect([...extractInvokingSkillIDs([assistantWithTools([{
+    type: "tool", name: "skill", state: { status: "completed", input: { id: "done" } },
+  }])])]).toEqual([])
+
+  const skills = [
+    { id: "alpha", name: "alpha", content: "", modelVisible: true },
+    { id: "beta", name: "beta", content: "", modelVisible: true },
+    { id: "zeta", name: "zeta", content: "", modelVisible: true },
+  ]
+  expect(sortSkillsByLoaded(skills, new Set(["beta"]), new Set(["zeta"])).map((skill) => skill.id))
+    .toEqual(["zeta", "beta", "alpha"])
 })

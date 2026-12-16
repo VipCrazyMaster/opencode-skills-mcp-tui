@@ -191,10 +191,17 @@ export function toSummaries(
   return [...deduped.values()].sort((a, b) => a.id.localeCompare(b.id))
 }
 
+const EMPTY_SKILL_IDS: ReadonlySet<string> = new Set()
+
 /** Loaded skills first, then model visibility, display name and ID. */
-export function sortSkillsByLoaded(skills: SkillSummary[], loaded: Set<string>): SkillSummary[] {
+export function sortSkillsByLoaded(
+  skills: SkillSummary[],
+  loaded: ReadonlySet<string>,
+  invoking: ReadonlySet<string> = EMPTY_SKILL_IDS,
+): SkillSummary[] {
   return [...skills].sort(
     (left, right) =>
+      Number(invoking.has(right.id)) - Number(invoking.has(left.id)) ||
       Number(loaded.has(right.id)) - Number(loaded.has(left.id)) ||
       Number(left.modelVisible === false) - Number(right.modelVisible === false) ||
       (left.name ?? left.id).localeCompare(right.name ?? right.id) ||
@@ -249,6 +256,75 @@ export function extractMessageSkillLoads(message: unknown): string[] {
       .filter((id): id is string => typeof id === "string" && id.length > 0)
   }
   return []
+}
+
+/** Streaming skill arguments are partial JSON; read only a complete id string. */
+function streamingSkillID(input: string): string | undefined {
+  try {
+    const parsed = JSON.parse(input) as { id?: unknown }
+    if (typeof parsed?.id === "string" && parsed.id.length > 0) return parsed.id
+  } catch {}
+  const key = '"id"'
+  const at = input.indexOf(key)
+  if (at < 0) return undefined
+  const colon = input.indexOf(":", at + key.length)
+  if (colon < 0) return undefined
+  let i = colon + 1
+  while (i < input.length && (input[i] === " " || input[i] === "\t" || input[i] === "\n" || input[i] === "\r")) i++
+  if (input[i] !== '"') return undefined
+  i++
+  let out = ""
+  while (i < input.length) {
+    const c = input[i++]
+    if (c === '"') return out.length > 0 ? out : undefined
+    if (c === "\\") {
+      if (i >= input.length) return undefined
+      const esc = input[i++]
+      if (esc === '"' || esc === "\\" || esc === "/") out += esc
+      else return undefined
+    } else out += c
+  }
+  return undefined
+}
+
+/**
+ * Exact skill IDs whose skill-tool call is still streaming or running.
+ * Running calls already carry structured input; streaming ones may carry a
+ * partial JSON string, so only a complete id string is trusted.
+ */
+export function extractMessageInvokingSkills(message: unknown): string[] {
+  const m = message as { type?: unknown; content?: unknown }
+  if (m.type !== "assistant" || !Array.isArray(m.content)) return []
+  const ids: string[] = []
+  for (const entry of m.content) {
+    const s = entry as {
+      type?: unknown
+      name?: unknown
+      state?: { status?: unknown; input?: unknown }
+    }
+    if (s.type !== "tool" || s.name !== "skill" || !s.state) continue
+    if (s.state.status !== "running" && s.state.status !== "streaming") continue
+    let id: unknown
+    if (typeof s.state.input === "string") id = streamingSkillID(s.state.input)
+    else if (s.state.input && typeof s.state.input === "object") {
+      id = (s.state.input as { id?: unknown }).id
+    }
+    if (typeof id === "string" && id.length > 0) ids.push(id)
+  }
+  return ids
+}
+
+/**
+ * Skill IDs invoked by unfinished skill-tool calls in the latest assistant
+ * message, so an abandoned earlier running entry cannot keep a row spinning.
+ */
+export function extractInvokingSkillIDs(messages: readonly unknown[]): Set<string> {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const entry = messages[index] as { type?: unknown }
+    if (entry?.type !== "assistant") continue
+    return new Set(extractMessageInvokingSkills(entry))
+  }
+  return new Set()
 }
 
 /** Project an ascending message window; summary/recent text never proves a new load. */
