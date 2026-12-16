@@ -97,7 +97,7 @@ In a local checkout, use [Bun](https://bun.sh):
 
 ```bash
 bun install
-bun run build
+bun run compile
 bun run test
 ```
 
