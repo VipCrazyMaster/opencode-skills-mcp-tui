@@ -47,14 +47,15 @@ Run `/skills-sidebar` to open the settings panel.
 
   **Hidden skills:** omitted from the model's available list by metadata or permission rules, **not offered for automatic discovery/invocation**, but can be explicitly loaded with `@skill-id`. Hidden does not mean loading is disabled.
 
-  Every scope retains current-stage loaded IDs. Loaded skills, including hidden ones, are pinned to the top. Automatic invocation still follows the host's permission rules. Display scope does not change permissions, and hiding the panel does not disable skills.
+  Every scope retains current-stage loaded IDs. Loaded and currently invoked skills, including hidden ones, are pinned to the top. Skills invoked during the current active assistant turn show a green status dot until the turn ends. Automatic invocation still follows the host's permission rules. Display scope does not change permissions, and hiding the panel does not disable skills.
 - **Sidebar colors:**
 
   | Item | Color |
   | --- | --- |
   | Skills title and expand/collapse arrow | White in dark mode; black in light mode |
   | Unloaded, model-visible skill names and bullets | White in dark mode; black in light mode |
-  | Loaded skill names and bullets, including hidden skills | Theme selection highlight |
+  | Skill dot while invoked in the active turn | Theme success color (green) |
+  | Loaded skill names and bullets, including hidden skills | White in dark mode; black in light mode |
   | Unloaded hidden skills, header counts, and token estimates | Theme muted color |
 
   Colors update when the active mode or theme changes. Unloaded model-visible skills do not use the theme's body text color, which can resemble the loaded highlight in themes such as `tokyonight light`.

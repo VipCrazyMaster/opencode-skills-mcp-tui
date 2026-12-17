@@ -556,19 +556,21 @@ test("extracts active skill IDs from streaming and running skill tool calls", ()
   expect(extractMessageInvokingSkills({ type: "skill", skill: "direct", name: "direct" })).toEqual([])
 })
 
-test("collects active skill IDs from the latest assistant message and sorts active rows first", () => {
-  const messages = [
-    assistantWithTools([{ type: "tool", name: "skill", state: { status: "running", input: { id: "stale" } } }]),
-    { type: "user", text: "next turn" },
+test("collects skill IDs invoked in the active turn and sorts active rows first", () => {
+  const completed = (id: string) => assistantWithTools([{ type: "tool", name: "skill", state: {
+    status: "completed", input: { id },
+    content: [{ type: "text", text: "<skill_content name=\"" + id + "\">\n# " + id }],
+  } }])
+  const activeMessages = [
+    { type: "user", text: "current turn" },
+    completed("done"),
     assistantWithTools([
       { type: "tool", name: "skill", state: { status: "running", input: { id: "zeta" } } },
       { type: "tool", name: "skill", state: { status: "streaming", input: '{"id":"alpha"}' } },
     ]),
   ]
-  expect([...extractInvokingSkillIDs(messages)].sort()).toEqual(["alpha", "zeta"])
-  expect([...extractInvokingSkillIDs([assistantWithTools([{
-    type: "tool", name: "skill", state: { status: "completed", input: { id: "done" } },
-  }])])]).toEqual([])
+  expect([...extractInvokingSkillIDs(activeMessages)].sort()).toEqual(["alpha", "done", "zeta"])
+  expect([...extractInvokingSkillIDs([...activeMessages, { type: "idle" }])]).toEqual([])
 
   const skills = [
     { id: "alpha", name: "alpha", content: "", modelVisible: true },

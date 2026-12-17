@@ -1,6 +1,6 @@
 /** @jsxImportSource @opentui/solid */
 
-import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
+import { For, Show, createMemo, createSignal } from "solid-js"
 import type { Accessor } from "solid-js"
 import type { MouseEvent, ThemeMode } from "@opentui/core"
 import type { ResolvedTheme } from "@opencode/theme/tui"
@@ -8,10 +8,6 @@ import type { SkillDisplayMode, SkillSummary, SkillTokenMode } from "../skill-da
 import { estimateSkillTokens, estimateSkillListingTotal, formatTokenCount, sortSkillsByLoaded } from "../skill-data"
 
 const DEFAULT_VISIBLE_SKILLS = 5
-const ACTIVITY_FRAME_MS = 100
-const ACTIVITY_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-const activityIndicator = (now: number) =>
-  ACTIVITY_FRAMES[Math.floor(now / ACTIVITY_FRAME_MS) % ACTIVITY_FRAMES.length]
 
 export interface SkillsPanelProps {
   skills: Accessor<SkillSummary[]>
@@ -23,7 +19,7 @@ export interface SkillsPanelProps {
   tokenMode: Accessor<SkillTokenMode>
   /** All IDs loaded in the current stage, including skills hidden from the model listing. */
   loadedIDs: Accessor<Set<string>>
-  /** IDs whose skill-tool call is still streaming or running. */
+  /** IDs invoked in the current active turn; shown with a green dot and pinned first. */
   invokingIDs: Accessor<Set<string>>
   emptyMessage: Accessor<string>
   theme: Accessor<ResolvedTheme>
@@ -34,8 +30,6 @@ export interface SkillsPanelProps {
 }
 
 export function SkillsPanel(props: SkillsPanelProps) {
-  // Match the Themes picker selection, including dialog-specific overrides.
-  const loadedColor = () => props.theme().surface("dialog").background.action.primary.focused
   const activeColor = () => props.theme().text.feedback.success.base
   const normalColor = () => props.themeMode() === "light" ? "#000000" : "#ffffff"
   const [showAll, setShowAll] = createSignal(false)
@@ -48,13 +42,6 @@ export function SkillsPanel(props: SkillsPanelProps) {
     showAll() || displayedSkills().length <= DEFAULT_VISIBLE_SKILLS
       ? displayedSkills()
       : displayedSkills().slice(0, DEFAULT_VISIBLE_SKILLS))
-  const [animationNow, setAnimationNow] = createSignal(Date.now())
-  createEffect(() => {
-    if (props.invokingIDs().size === 0) return
-    setAnimationNow(Date.now())
-    const timer = setInterval(() => setAnimationNow(Date.now()), ACTIVITY_FRAME_MS)
-    onCleanup(() => clearInterval(timer))
-  })
   const loadedCount = createMemo(() => displayedSkills().filter((skill) => props.loadedIDs().has(skill.id)).length)
   const [stateWidth, setStateWidth] = createSignal(0)
   const totalCount = () => props.scope() === "registered" ? props.registeredCount() : props.modelVisibleCount()
@@ -115,9 +102,9 @@ export function SkillsPanel(props: SkillsPanelProps) {
             {(skill) => {
               const loaded = () => props.loadedIDs().has(skill.id)
               const invoking = () => props.invokingIDs().has(skill.id)
-              const color = () => loaded() ? loadedColor()
-                : skill.modelVisible === false ? props.theme().text.muted
-                : normalColor()
+              const color = () => loaded() || invoking()
+                ? normalColor()
+                : skill.modelVisible === false ? props.theme().text.muted : normalColor()
               // Open on mouseUp, not mouseDown: the host dialog's full-screen
               // backdrop closes the dialog on any mouseup it receives, so a
               // dialog opened during mousedown is dismissed by the release.
@@ -134,7 +121,7 @@ export function SkillsPanel(props: SkillsPanelProps) {
                     flexShrink={0}
                     fg={invoking() ? activeColor() : color()}
                   >
-                    {invoking() ? activityIndicator(animationNow()) : "•"}
+                    {"•"}
                   </text>
                   {/* Numeric height resets flexShrink; restore it afterwards. */}
                   <text

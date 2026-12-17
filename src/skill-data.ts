@@ -315,16 +315,27 @@ export function extractMessageInvokingSkills(message: unknown): string[] {
 }
 
 /**
- * Skill IDs invoked by unfinished skill-tool calls in the latest assistant
- * message, so an abandoned earlier running entry cannot keep a row spinning.
+ * Skill IDs invoked during the current active assistant turn, so the indicator
+ * stays lit until the turn finishes or the user starts a new turn.
  */
 export function extractInvokingSkillIDs(messages: readonly unknown[]): Set<string> {
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const entry = messages[index] as { type?: unknown }
-    if (entry?.type !== "assistant") continue
-    return new Set(extractMessageInvokingSkills(entry))
+  const list = messages as readonly any[]
+  if (list.at(-1)?.type === "idle") return new Set()
+  let start = -1
+  for (let index = list.length - 1; index >= 0; index--) {
+    if (list[index]?.type === "user") {
+      start = index
+      break
+    }
   }
-  return new Set()
+  if (start < 0) return new Set()
+  const ids = new Set<string>()
+  for (let index = start; index < list.length; index++) {
+    const message = list[index]
+    for (const id of extractMessageSkillLoads(message)) ids.add(id)
+    for (const id of extractMessageInvokingSkills(message)) ids.add(id)
+  }
+  return ids
 }
 
 /** Project an ascending message window; summary/recent text never proves a new load. */

@@ -1173,14 +1173,14 @@ test.each(["manual", "auto"])("successful %s compaction removes loaded-only hidd
     const foreground = (name: string) => view.captureSpans().lines.flatMap((line) => line.spans)
       .find((span) => span.text.includes(name))!.fg
     await view.waitForFrame((frame) => frame.includes("Skills (2 loaded · 1 visible)"))
-    expect(foreground("alpha").equals(purple)).toBe(true)
-    expect(foreground("beta").equals(purple)).toBe(true)
+    expect(foreground("alpha").equals(white)).toBe(true)
+    expect(foreground("beta").equals(white)).toBe(true)
     const compaction = { id: "msg_compact", type: "compaction", reason, summary: "alpha and beta were loaded", recent: '<skill_content name="beta">' }
     for (const status of ["running", "failed"]) {
       setMessages([...old, { ...compaction, status }])
       await view.flush()
       expect(view.captureCharFrame()).toContain("Skills (2 loaded · 1 visible)")
-      expect(foreground("beta").equals(purple)).toBe(true)
+      expect(foreground("beta").equals(white)).toBe(true)
     }
     setMessages([...old, { ...compaction, status: "completed" }])
     events.get("session.compaction.ended")!({ data: { sessionID: "session-1", reason } })
@@ -1208,7 +1208,7 @@ test.each(["manual", "auto"])("successful %s compaction removes loaded-only hidd
     await view.mockMouse.click(4, 0)
     await view.flush()
     expect(foreground("alpha").equals(white)).toBe(true)
-    expect(foreground("beta").equals(purple)).toBe(true)
+    expect(foreground("beta").equals(white)).toBe(true)
     expect(view.captureCharFrame().indexOf("beta")).toBeLessThan(view.captureCharFrame().indexOf("alpha"))
   })
   expect(events.size).toBe(0)
@@ -1817,7 +1817,7 @@ test("unloaded visible skills stay black or white when theme text matches the lo
       setMode(nextMode)
       await view.flush()
       const normal = RGBA.fromHex(nextMode === "light" ? "#000000" : "#ffffff")
-      for (const [id, name, color] of [["alpha", "Alpha", normal], ["beta", "Beta", highlight], ["gamma", "Gamma", muted], ["delta", "Delta", highlight]] as const) {
+      for (const [id, name, color] of [["alpha", "Alpha", normal], ["beta", "Beta", normal], ["gamma", "Gamma", muted], ["delta", "Delta", normal]] as const) {
         const row = view.renderer.root.findDescendantById(`skills-panel.${id}`)!
         const spans = view.captureSpans().lines[row.y].spans
         expect(spans.find((span) => span.text.includes(name))!.fg.equals(color)).toBe(true)
@@ -1870,9 +1870,9 @@ test("loaded rows match the theme picker selection, not accent or agent colors; 
     expect(view.captureCharFrame()).toContain("Skills (1 loaded · 2 visible)")
     expect(foreground("(").equals(context.theme.text.muted)).toBe(true)
     expect(foreground("1 loaded · 2 visible").equals(context.theme.text.muted)).toBe(true)
-    expect(foreground("beta").equals(orange)).toBe(true)
+    expect(foreground("beta").equals(white)).toBe(true)
     const bulletColor = () => view.captureSpans().lines[1].spans.find((span) => span.text.includes("•"))!.fg
-    expect(bulletColor().equals(orange)).toBe(true)
+    expect(bulletColor().equals(white)).toBe(true)
     expect(foreground("alpha").equals(white)).toBe(true)
     setColor(blue)
     await view.flush()
@@ -1880,13 +1880,13 @@ test("loaded rows match the theme picker selection, not accent or agent colors; 
     expect(foreground("▼").equals(RGBA.fromHex("#000000"))).toBe(true)
     expect(foreground("(").equals(context.theme.text.muted)).toBe(true)
     expect(foreground("1 loaded · 2 visible").equals(context.theme.text.muted)).toBe(true)
-    expect(foreground("beta").equals(blue)).toBe(true)
-    expect(bulletColor().equals(blue)).toBe(true)
+    expect(foreground("beta").equals(RGBA.fromHex("#000000"))).toBe(true)
+    expect(bulletColor().equals(RGBA.fromHex("#000000"))).toBe(true)
     expect(foreground("alpha").equals(RGBA.fromHex("#000000"))).toBe(true)
     setAgentColor(RGBA.fromHex("#70b48f"))
     await view.flush()
-    expect(foreground("beta").equals(blue)).toBe(true)
-    expect(bulletColor().equals(blue)).toBe(true)
+    expect(foreground("beta").equals(RGBA.fromHex("#000000"))).toBe(true)
+    expect(bulletColor().equals(RGBA.fromHex("#000000"))).toBe(true)
     await view.mockMouse.click(4, 0)
     await view.waitForFrame((frame) => frame.includes("▶ Skills (1 loaded · 2 visible)"))
     expect(foreground("Skills").equals(RGBA.fromHex("#000000"))).toBe(true)
@@ -1918,7 +1918,7 @@ test("same-name skills share one label; only the loaded ID is colored and the pr
   await withPanel(context, async (view) => {
     await view.waitForFrame((frame) => (frame.match(/Review/g) ?? []).length === 2)
     const rows = view.captureSpans().lines.flatMap((line) => line.spans).filter((span) => span.text.includes("Review"))
-    expect(rows.map((row) => row.fg.equals(purple))).toEqual([true, false])
+    expect(rows.map((row) => row.fg.equals(white))).toEqual([true, true])
     await view.mockMouse.click(4, 0)
     await view.waitForFrame((frame) => frame.includes("▶ Skills (1 loaded · 2 visible)"))
     await view.mockMouse.click(4, 0)
@@ -1988,8 +1988,8 @@ test("successful hidden loads retain one highlighted row per loaded ID, even aft
     expect((frame.split("\n").slice(1).join("\n").match(/visible/g) ?? []).length).toBe(1)
     const rows = view.captureSpans().lines.slice(1).flatMap((line) => line.spans)
     expect(rows.find((span) => span.text.includes("visible"))!.fg.equals(white)).toBe(true)
-    expect(rows.find((span) => span.text.includes("loaded"))!.fg.equals(purple)).toBe(true)
-    expect(highlightedRows().length).toBe(6)
+    expect(rows.find((span) => span.text.includes("loaded"))!.fg.equals(white)).toBe(true)
+    expect(highlightedRows().length).toBe(0)
     expect(mutedRows().length).toBe(0)
     expect(frame).not.toContain("failed")
     expect(frame).toContain("▼ Skills (6 loaded · 2 visible)")
@@ -2007,7 +2007,7 @@ test("successful hidden loads retain one highlighted row per loaded ID, even aft
     await view.mockMouse.click(4, 0)
     await view.waitForFrame((frame) => frame.includes("• manual"))
     expect(view.captureCharFrame()).toContain("▼ Skills (6 loaded · 0 visible)")
-    expect(highlightedRows().length).toBe(6)
+    expect(highlightedRows().length).toBe(0)
     expect(mutedRows().length).toBe(0)
     expect(view.captureCharFrame()).not.toContain("• visible")
     expect(view.captureCharFrame()).not.toContain("No model-visible skills")
@@ -2020,7 +2020,7 @@ test("successful hidden loads retain one highlighted row per loaded ID, even aft
     setMessages([...messages(), { type: "user", skills: [{ id: "manual" }, { id: "manual" }] }])
     await view.waitForFrame((frame) => frame.includes("Skills (1 loaded · 0 visible)"))
     expect(view.captureCharFrame()).toContain("• manual")
-    expect(highlightedRows().length).toBe(1)
+    expect(highlightedRows().length).toBe(0)
     expect(mutedRows().length).toBe(0)
     expect(view.captureCharFrame()).not.toContain(" tok")
   }, { width: 60, height: 16 })
@@ -2049,8 +2049,8 @@ test.each(["tool", "attachment", "direct"])("hidden skills appear only after a s
     await view.waitForFrame((frame) => frame.includes("• Hidden"))
     expect(view.captureCharFrame()).toContain("Skills (1 loaded · 0 visible)")
     const row = view.captureSpans().lines[1].spans
-    expect(row.find((span) => span.text.includes("•"))!.fg.equals(purple)).toBe(true)
-    expect(row.find((span) => span.text.includes(skill.name))!.fg.equals(purple)).toBe(true)
+    expect(row.find((span) => span.text.includes("•"))!.fg.equals(white)).toBe(true)
+    expect(row.find((span) => span.text.includes(skill.name))!.fg.equals(white)).toBe(true)
     const before = JSON.stringify({ skill, messages: messages() })
     await view.mockMouse.click(4, 1)
     const dialogView = await testRender(() => dialogRender(), { width: 60, height: 16 })
@@ -2485,7 +2485,7 @@ test("Header counts hides only header counts, preserving highlights and optional
     expect(view.captureCharFrame()).not.toContain("loaded")
     expect(view.captureCharFrame()).toContain(estimate)
     const row = view.captureSpans().lines.find((line) => line.spans.some((span) => span.text.includes("One")))!
-    expect(row.spans.some((span) => span.text.includes("One") && span.fg.equals(context.theme.background.action.primary.focused))).toBe(true)
+    expect(row.spans.some((span) => span.text.includes("One") && span.fg.equals(white))).toBe(true)
     await view.mockMouse.click(4, 0)
     await view.waitForFrame((frame) => frame.includes("▶ Skills"))
     expect(view.captureCharFrame()).toContain(estimate)
@@ -2522,7 +2522,7 @@ test("Show sidebar only hides the panel; Display scope retains loaded IDs and cu
     await host.change("switch", "left")
     await view.waitForFrame((frame) => frame.includes("Skills (2 loaded)") && frame.includes("• removed-definition"))
     const highlightedRows = () => view.captureSpans().lines.filter((line) => line.spans.some((span) => span.text.includes("•") && span.fg.equals(context.theme.surface("dialog").background.action.primary.focused)))
-    expect(highlightedRows().length).toBe(2)
+    expect(highlightedRows().length).toBe(0)
     setMessages([...messages(), { id: "compact", type: "compaction", status: "running" }])
     await view.flush()
     expect(view.captureCharFrame()).toContain("• Manual")
@@ -2534,7 +2534,7 @@ test("Show sidebar only hides the panel; Display scope retains loaded IDs and cu
     expect(highlightedRows().length).toBe(0)
     setMessages([...messages(), { type: "user", skills: [{ id: "manual" }] }])
     await view.waitForFrame((frame) => frame.includes("Skills (1 loaded)") && frame.includes("• Manual"))
-    expect(highlightedRows().length).toBe(1)
+    expect(highlightedRows().length).toBe(0)
     await host.change("scope", "left")
     await view.waitForFrame((frame) => frame.includes("• Manual") && frame.includes("• Visible"))
     expect(view.captureCharFrame()).toContain("• No desc")
@@ -2574,7 +2574,7 @@ test("loaded hidden skills are pinned; unloaded hidden rows and token values sta
     const spans = (id: string) => view.captureSpans().lines[node(id)!.y].spans.filter((span) => span.text.trim())
     const expectManualHighlight = () => {
       const row = spans("manual")
-      expect(row.filter((span) => !span.text.includes("tok")).every((span) => span.fg.equals(context.theme.surface("dialog").background.action.primary.focused))).toBe(true)
+      expect(row.filter((span) => !span.text.includes("tok")).every((span) => span.fg.equals(white))).toBe(true)
       expect(row.filter((span) => span.text.includes("tok")).every((span) => span.fg.equals(muted()))).toBe(true)
     }
     await view.waitForFrame((frame) => frame.includes("Skills (2 loaded · 6 registered)"))
@@ -2584,7 +2584,7 @@ test("loaded hidden skills are pinned; unloaded hidden rows and token values sta
     expect(order()).toEqual(["loaded", "manual", "visible", "shared", "denied", "missing"])
     for (const id of ["denied", "missing"]) expect(spans(id).every((span) => span.fg.equals(muted()))).toBe(true)
     expectManualHighlight()
-    expect(spans("loaded").some((span) => span.text.includes("Zulu") && span.fg.equals(context.theme.surface("dialog").background.action.primary.focused))).toBe(true)
+    expect(spans("loaded").some((span) => span.text.includes("Zulu") && span.fg.equals(white))).toBe(true)
     expect(spans("shared").some((span) => span.text.includes("Shared") && span.fg.equals(white))).toBe(true)
     setMuted(RGBA.fromHex("#6f767e"))
     await view.flush()
@@ -3208,65 +3208,49 @@ test("new terminals start collapsed and show only five skills until expanded", a
   }, { width: 60, height: 16 })
 })
 
-test("the currently invoked skill shows the spinner indicator and stays at the top", async () => {
-  const [messageRevision, setMessageRevision] = createSignal(0)
+test("skills invoked in the active turn show a green dot and pin first until the turn ends", async () => {
+  const [rev, setRev] = createSignal(0)
   const messages: any[] = [
-    {
-      id: "msg_running",
-      type: "assistant",
-      content: [{
-        type: "tool",
-        id: "call_1",
-        name: "skill",
-        state: { status: "running", input: { id: "skillh" }, metadata: {} },
-      }],
-    },
+    { type: "user", text: "go" },
+    { type: "assistant", content: [{ type: "tool", name: "skill", state: { status: "running", input: { id: "skillh" } } }] },
   ]
   const ids = ["skilla", "skillb", "skillc", "skilld", "skille", "skillf", "skillg", "skillh"]
   const skills = ids.map((id) => ({ id, name: id, description: id, content: "# " + id }))
-  const context = makeContext({
-    skills: () => skills,
-    messages: () => { messageRevision(); return messages },
-  })
-  const frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-  const spinnerRow = (frame: string, id: string) => {
-    const row = frame.split("\n").find((line) => line.trim().endsWith(" " + id))
-    expect(row).toBeDefined()
-    const trimmed = row!.trim()
-    expect(trimmed.length).toBe(id.length + 2)
-    expect(frames).toContain(trimmed[0])
-    expect(trimmed[1]).toBe(" ")
-  }
+  const context = makeContext({ skills: () => skills, messages: () => { rev(); return messages } })
+  const green = RGBA.fromHex("#22c55e")
+  context.theme.text.feedback.success.base = green
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) => frame.includes("skillh") && frame.includes("3 more"))
-    let frame = view.captureCharFrame()
-    // Active skill sorts before loaded/alphabetical rows and takes one of the five slots.
-    const lines = frame.split("\n").filter((line) => line.trim().length > 0)
-    expect(lines[1].trim().endsWith(" skillh")).toBe(true)
-    spinnerRow(frame, "skillh")
-    expect(frame).not.toContain("skille")
-    expect(frame).not.toContain("skillf")
-    expect(frame).not.toContain("skillg")
-
-    messages[0] = {
-      id: "msg_done",
-      type: "assistant",
-      content: [{
-        type: "tool",
-        id: "call_1",
-        name: "skill",
-        state: {
-          status: "completed",
-          input: { id: "skillh" },
-          content: [{ type: "text", text: '<skill_content name="skillh">\n# Skillh' }],
-        },
-      }],
+    const spansOf = () => {
+      const node = view.renderer.root.findDescendantById("skills-panel.skillh")!
+      return view.captureSpans().lines[node.y].spans
     }
-    setMessageRevision(1)
-    await view.waitForFrame((next) => next.includes("1 loaded") && next.includes("• skillh"))
-    frame = view.captureCharFrame()
-    const thetaRow = frame.split("\n").find((line) => line.trim().endsWith(" skillh"))!
-    expect(thetaRow).toContain("• skillh")
-    expect(frames.split("").some((glyph) => thetaRow.includes(glyph + " skillh"))).toBe(false)
+    const bullet = (list: any[]) => list.find((span) => span.text.includes("•"))!.fg
+    const nameColor = (list: any[]) => list.find((span) => span.text.includes("skillh"))!.fg
+    await view.waitForFrame((frame) => frame.includes("skillh") && frame.includes("3 more"))
+    expect(view.captureCharFrame().split(String.fromCharCode(10))[1].trim()).toBe("• skillh")
+    let spans = spansOf()
+    expect(bullet(spans).equals(green)).toBe(true)
+    expect(nameColor(spans).equals(white)).toBe(true)
+
+    messages[1] = {
+      type: "assistant",
+      content: [{ type: "tool", name: "skill", state: {
+        status: "completed", input: { id: "skillh" },
+        content: [{ type: "text", text: '<skill_content name="skillh">' }],
+      } }],
+    }
+    setRev(1)
+    await view.waitForFrame((frame) => frame.includes("1 loaded"))
+    spans = spansOf()
+    expect(bullet(spans).equals(green)).toBe(true)
+    expect(nameColor(spans).equals(white)).toBe(true)
+
+    messages.push({ type: "idle" })
+    setRev(2)
+    await view.flush()
+    spans = spansOf()
+    expect(bullet(spans).equals(white)).toBe(true)
+    expect(nameColor(spans).equals(white)).toBe(true)
+    expect(view.captureCharFrame().split(String.fromCharCode(10))[1].trim()).toBe("• skillh")
   }, { width: 60, height: 16 })
 })

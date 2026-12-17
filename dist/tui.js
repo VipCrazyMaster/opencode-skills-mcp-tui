@@ -9,7 +9,7 @@ import { setProp as _$setProp3 } from "@opentui/solid";
 import { createElement as _$createElement3 } from "@opentui/solid";
 import { readFileSync } from "fs";
 import { CliRenderEvents as CliRenderEvents2, CodeRenderable, InputRenderable, SyntaxStyle, TextAttributes, isRenderable } from "@opentui/core";
-import { Show as Show3, createEffect as createEffect3, createMemo as createMemo2, createSignal as createSignal3, onCleanup as onCleanup3 } from "solid-js";
+import { Show as Show3, createEffect as createEffect2, createMemo as createMemo2, createSignal as createSignal3, onCleanup as onCleanup2 } from "solid-js";
 import { useTerminalDimensions as useTerminalDimensions2, useRenderer } from "@opentui/solid";
 
 // src/components/skills-panel.tsx
@@ -21,7 +21,7 @@ import { insert as _$insert } from "@opentui/solid";
 import { memo as _$memo } from "@opentui/solid";
 import { setProp as _$setProp } from "@opentui/solid";
 import { createElement as _$createElement } from "@opentui/solid";
-import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { For, Show, createMemo, createSignal } from "solid-js";
 
 // src/skill-data.ts
 import { posix, win32 } from "path";
@@ -259,13 +259,27 @@ function extractMessageInvokingSkills(message) {
   return ids;
 }
 function extractInvokingSkillIDs(messages) {
-  for (let index = messages.length - 1;index >= 0; index--) {
-    const entry = messages[index];
-    if (entry?.type !== "assistant")
-      continue;
-    return new Set(extractMessageInvokingSkills(entry));
+  const list = messages;
+  if (list.at(-1)?.type === "idle")
+    return new Set;
+  let start = -1;
+  for (let index = list.length - 1;index >= 0; index--) {
+    if (list[index]?.type === "user") {
+      start = index;
+      break;
+    }
   }
-  return new Set;
+  if (start < 0)
+    return new Set;
+  const ids = new Set;
+  for (let index = start;index < list.length; index++) {
+    const message = list[index];
+    for (const id of extractMessageSkillLoads(message))
+      ids.add(id);
+    for (const id of extractMessageInvokingSkills(message))
+      ids.add(id);
+  }
+  return ids;
 }
 function extractSkillLoadState(messages) {
   const loaded = new Set;
@@ -308,11 +322,7 @@ async function backfillLoadedSkills(ctx, sessionID, signal) {
 
 // src/components/skills-panel.tsx
 var DEFAULT_VISIBLE_SKILLS = 5;
-var ACTIVITY_FRAME_MS = 100;
-var ACTIVITY_FRAMES = ["\u280B", "\u2819", "\u2839", "\u2838", "\u283C", "\u2834", "\u2826", "\u2827", "\u2807", "\u280F"];
-var activityIndicator = (now) => ACTIVITY_FRAMES[Math.floor(now / ACTIVITY_FRAME_MS) % ACTIVITY_FRAMES.length];
 function SkillsPanel(props) {
-  const loadedColor = () => props.theme().surface("dialog").background.action.primary.focused;
   const activeColor = () => props.theme().text.feedback.success.base;
   const normalColor = () => props.themeMode() === "light" ? "#000000" : "#ffffff";
   const [showAll, setShowAll] = createSignal(false);
@@ -322,14 +332,6 @@ function SkillsPanel(props) {
   });
   const hiddenCount = createMemo(() => Math.max(0, displayedSkills().length - DEFAULT_VISIBLE_SKILLS));
   const visibleSkills = createMemo(() => showAll() || displayedSkills().length <= DEFAULT_VISIBLE_SKILLS ? displayedSkills() : displayedSkills().slice(0, DEFAULT_VISIBLE_SKILLS));
-  const [animationNow, setAnimationNow] = createSignal(Date.now());
-  createEffect(() => {
-    if (props.invokingIDs().size === 0)
-      return;
-    setAnimationNow(Date.now());
-    const timer = setInterval(() => setAnimationNow(Date.now()), ACTIVITY_FRAME_MS);
-    onCleanup(() => clearInterval(timer));
-  });
   const loadedCount = createMemo(() => displayedSkills().filter((skill) => props.loadedIDs().has(skill.id)).length);
   const [stateWidth, setStateWidth] = createSignal(0);
   const totalCount = () => props.scope() === "registered" ? props.registeredCount() : props.modelVisibleCount();
@@ -464,7 +466,7 @@ function SkillsPanel(props) {
               children: (skill) => {
                 const loaded = () => props.loadedIDs().has(skill.id);
                 const invoking = () => props.invokingIDs().has(skill.id);
-                const color = () => loaded() ? loadedColor() : skill.modelVisible === false ? props.theme().text.muted : normalColor();
+                const color = () => loaded() || invoking() ? normalColor() : skill.modelVisible === false ? props.theme().text.muted : normalColor();
                 const onRowMouseUp = (event) => {
                   if (event.button !== 0 && event.button !== 1 && event.button !== 2)
                     return;
@@ -473,54 +475,51 @@ function SkillsPanel(props) {
                   props.onSkillClick(skill, event.button);
                 };
                 return (() => {
-                  var _el$13 = _$createElement("box"), _el$14 = _$createElement("text"), _el$15 = _$createElement("text");
+                  var _el$13 = _$createElement("box"), _el$14 = _$createElement("text"), _el$16 = _$createElement("text");
                   _$insertNode(_el$13, _el$14);
-                  _$insertNode(_el$13, _el$15);
+                  _$insertNode(_el$13, _el$16);
                   _$setProp(_el$13, "width", "100%");
                   _$setProp(_el$13, "flexDirection", "row");
                   _$setProp(_el$13, "columnGap", 1);
                   _$setProp(_el$13, "onMouseUp", onRowMouseUp);
+                  _$insertNode(_el$14, _$createTextNode(`\u2022`));
                   _$setProp(_el$14, "flexShrink", 0);
-                  _$insert(_el$14, (() => {
-                    var _c$2 = _$memo(() => !!invoking());
-                    return () => _c$2() ? activityIndicator(animationNow()) : "\u2022";
-                  })());
-                  _$setProp(_el$15, "flexGrow", 1);
-                  _$setProp(_el$15, "minWidth", 0);
-                  _$setProp(_el$15, "height", 1);
-                  _$setProp(_el$15, "flexShrink", 1);
-                  _$setProp(_el$15, "wrapMode", "none");
-                  _$setProp(_el$15, "truncate", true);
-                  _$insert(_el$15, () => skill.name ?? skill.id);
+                  _$setProp(_el$16, "flexGrow", 1);
+                  _$setProp(_el$16, "minWidth", 0);
+                  _$setProp(_el$16, "height", 1);
+                  _$setProp(_el$16, "flexShrink", 1);
+                  _$setProp(_el$16, "wrapMode", "none");
+                  _$setProp(_el$16, "truncate", true);
+                  _$insert(_el$16, () => skill.name ?? skill.id);
                   _$insert(_el$13, _$createComponent(Show, {
                     get when() {
                       return props.tokenMode() !== "off";
                     },
                     get children() {
-                      var _el$16 = _$createElement("text");
-                      _$setProp(_el$16, "height", 1);
-                      _$setProp(_el$16, "flexShrink", 0);
-                      _$setProp(_el$16, "textAlign", "right");
-                      _$insert(_el$16, () => tokenLabel(estimates().get(skill.id)));
+                      var _el$17 = _$createElement("text");
+                      _$setProp(_el$17, "height", 1);
+                      _$setProp(_el$17, "flexShrink", 0);
+                      _$setProp(_el$17, "textAlign", "right");
+                      _$insert(_el$17, () => tokenLabel(estimates().get(skill.id)));
                       _$effect((_p$) => {
                         var _v$9 = `skills-panel.${skill.id}.tokens`, _v$0 = tokenWidth(), _v$1 = props.theme().text.muted;
-                        _v$9 !== _p$.e && (_p$.e = _$setProp(_el$16, "id", _v$9, _p$.e));
-                        _v$0 !== _p$.t && (_p$.t = _$setProp(_el$16, "width", _v$0, _p$.t));
-                        _v$1 !== _p$.a && (_p$.a = _$setProp(_el$16, "fg", _v$1, _p$.a));
+                        _v$9 !== _p$.e && (_p$.e = _$setProp(_el$17, "id", _v$9, _p$.e));
+                        _v$0 !== _p$.t && (_p$.t = _$setProp(_el$17, "width", _v$0, _p$.t));
+                        _v$1 !== _p$.a && (_p$.a = _$setProp(_el$17, "fg", _v$1, _p$.a));
                         return _p$;
                       }, {
                         e: undefined,
                         t: undefined,
                         a: undefined
                       });
-                      return _el$16;
+                      return _el$17;
                     }
                   }), null);
                   _$effect((_p$) => {
                     var _v$10 = `skills-panel.${skill.id}`, _v$11 = invoking() ? activeColor() : color(), _v$12 = color();
                     _v$10 !== _p$.e && (_p$.e = _$setProp(_el$13, "id", _v$10, _p$.e));
                     _v$11 !== _p$.t && (_p$.t = _$setProp(_el$14, "fg", _v$11, _p$.t));
-                    _v$12 !== _p$.a && (_p$.a = _$setProp(_el$15, "fg", _v$12, _p$.a));
+                    _v$12 !== _p$.a && (_p$.a = _$setProp(_el$16, "fg", _v$12, _p$.a));
                     return _p$;
                   }, {
                     e: undefined,
@@ -602,7 +601,7 @@ import { setProp as _$setProp2 } from "@opentui/solid";
 import { createElement as _$createElement2 } from "@opentui/solid";
 import { CliRenderEvents } from "@opentui/core";
 import { useTerminalDimensions } from "@opentui/solid";
-import { For as For2, Show as Show2, createEffect as createEffect2, createSignal as createSignal2, onCleanup as onCleanup2 } from "solid-js";
+import { For as For2, Show as Show2, createEffect, createSignal as createSignal2, onCleanup } from "solid-js";
 var OPTIONS = [{
   key: "switch",
   label: "Show sidebar",
@@ -692,7 +691,7 @@ function SkillsDialog(props) {
       run: () => change(1)
     }]
   }));
-  createEffect2(() => {
+  createEffect(() => {
     const index = selected();
     const option = OPTIONS[index];
     dims().height;
@@ -706,7 +705,7 @@ function SkillsDialog(props) {
     };
     props.ctx.renderer.once(CliRenderEvents.FRAME, reveal);
     props.ctx.renderer.requestRender();
-    onCleanup2(() => props.ctx.renderer.off(CliRenderEvents.FRAME, reveal));
+    onCleanup(() => props.ctx.renderer.off(CliRenderEvents.FRAME, reveal));
   });
   const click = (event, action) => {
     if (event.button !== 0)
@@ -968,14 +967,14 @@ function SkillPreviewDialog(props) {
   let markdown;
   const scene = useRenderer();
   const syntaxStyle = createMemo2(() => createMarkdownSyntax(props.theme(), scene.nativeScene));
-  createEffect3((previous) => {
+  createEffect2((previous) => {
     const style = syntaxStyle();
     if (markdown)
       updateMarkdownCode(markdown, style);
     previous?.destroy();
     return style;
   });
-  onCleanup3(() => syntaxStyle().destroy());
+  onCleanup2(() => syntaxStyle().destroy());
   const background = () => props.theme().surface("dialog").background.base;
   const onPreviewMouseUp = (event) => {
     const url = resolveLinkToOpen(event, () => props.renderer.getSelection() !== null, props.renderer.getLinkAt);
@@ -1548,7 +1547,7 @@ var tui_default = definePlugin({
       append: "sidebar.content",
       render: (input) => {
         const session = createMemo2(() => ctx.data.session.get(input.sessionID));
-        createEffect3(() => {
+        createEffect2(() => {
           const location = session()?.location;
           if (!location || disposed)
             return;
@@ -1558,7 +1557,7 @@ var tui_default = definePlugin({
           });
         });
         const panel = createMemo2(() => skillsView(input.sessionID, settings().scope, loadedBySession().get(input.sessionID) ?? EMPTY_LOADED_SKILLS));
-        createEffect3(() => {
+        createEffect2(() => {
           const location = session()?.location;
           const token = settings().token;
           if (!location || disposed || settings().switch !== "on" || token !== "load-delta" && token !== "loaded-total")
@@ -1566,7 +1565,7 @@ var tui_default = definePlugin({
           for (const skill of panel().skills)
             ensureFileSamples(skill, location);
         });
-        createEffect3(() => {
+        createEffect2(() => {
           const messages = ctx.data.session.message.list(input.sessionID);
           applyLoads(input.sessionID, extractSkillLoadState(messages));
           applyInvoking(input.sessionID, extractInvokingSkillIDs(messages));
