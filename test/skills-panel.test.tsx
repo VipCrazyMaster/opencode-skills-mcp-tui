@@ -3171,13 +3171,16 @@ test.each(["left-click", "middle-click", "right-click", "off"] as const)("sideba
 })
 
 
-test("new terminals start collapsed and show only five skills until expanded", async () => {
+test("new terminals start expanded and show only five skills until expanded", async () => {
   const ids = ["skilla", "skillb", "skillc", "skilld", "skille", "skillf", "skillg", "skillh"]
   const skills = ids.map((id) => ({ id, name: id, description: id, content: "# " + id }))
   const context = makeContext({ useProductionCollapsed: true, skills: () => skills })
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) => frame.includes("▶ Skills"))
-    expect(view.captureCharFrame()).not.toContain("skilla")
+    await view.waitForFrame((frame) => frame.includes("▼ Skills") && frame.includes("skilla") && frame.includes("3 more"))
+    const frame = view.captureCharFrame()
+    for (const id of ids.slice(0, 5)) expect(frame).toContain(id)
+    for (const id of ids.slice(5)) expect(frame).not.toContain(id)
+    expect(frame).toContain("▸ 3 more")
   }, { width: 60, height: 16 })
 
   const expanded = makeContext({ skills: () => skills })

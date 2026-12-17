@@ -1111,7 +1111,7 @@ var tui_default = definePlugin({
   setup(ctx) {
     const [ui, mutateUI] = ctx.storage.memory("prefs", {
       initial: {
-        collapsed: true,
+        collapsed: false,
         switch: "on",
         scope: "model",
         preview: "left-click",
