@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "opencode-skills-sidebar",
+      "name": "opencode-skills-mcp-tui",
       "devDependencies": {
         "@opencode/client": "^2.0.16",
         "@opencode/plugin": "^2.0.16",

@@ -5,14 +5,16 @@ import type { Plugin } from "@opencode/plugin/tui"
 import { CliRenderEvents, CodeRenderable, InputRenderable, SyntaxStyle, TextAttributes, isRenderable } from "@opentui/core"
 import type { MouseEvent, Renderable } from "@opentui/core"
 import { Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
-import type { Accessor } from "solid-js"
+import type { Accessor, Setter } from "solid-js"
 import type { LocationRef } from "@opencode/client"
 import { useTerminalDimensions, useRenderer } from "@opentui/solid"
 import type { ResolvedTheme } from "@opencode/theme/tui"
 import { SkillsPanel } from "./components/skills-panel"
+import { McpPanel } from "./components/mcp-panel"
 import { SkillsDialog } from "./components/skills-dialog"
 import type { SkillsSiderSettings } from "./components/skills-dialog"
 import { openUrl, resolveLinkToOpen } from "./open-link"
+import { extractInvokingMcpServers, extractUsedMcpCallCounts } from "./mcp-data"
 import {
   backfillLoadedSkills,
   extractInvokingSkillIDs,
@@ -28,6 +30,8 @@ import {
 
 const EMPTY_LOADED_SKILLS = new Set<string>()
 const EMPTY_INVOKING_SKILLS = new Set<string>()
+const EMPTY_MCP_SERVERS: ReadonlySet<string> = new Set()
+const EMPTY_DISMISSED_IDS: ReadonlySet<string> = new Set()
 
 // shortcut: runtime imports of @opencode/plugin/tui or @opencode/client/solid load
 // @opencode/schema against the host binary's embedded effect, which broke on the
@@ -207,7 +211,7 @@ function SkillPreviewDialog(props: {
 }
 
 export default definePlugin({
-  id: "opencode-skills-tui",
+  id: "opencode-skills-mcp-tui",
   setup(ctx) {
     // Keep collapse per-terminal. Old in-memory settings seed the durable store on reload.
     const [ui, mutateUI] = ctx.storage.memory<Omit<SkillsSiderSettings, "token"> & { token: SkillsSiderSettings["token"] | "metadata" | "instructions"; collapsed: boolean; displayMode?: SkillDisplayMode }>("prefs", {
@@ -244,6 +248,12 @@ export default definePlugin({
 
     const [loadedBySession, setLoadedBySession] = createSignal(new Map<string, Set<string>>())
     const [invokingBySession, setInvokingBySession] = createSignal(new Map<string, Set<string>>())
+    const [invokingMcpBySession, setInvokingMcpBySession] = createSignal(new Map<string, Set<string>>())
+    const [usedMcpBySession, setUsedMcpBySession] = createSignal(new Map<string, Set<string>>())
+    const [dismissedSkillsBySession, setDismissedSkillsBySession] = createSignal(new Map<string, Set<string>>())
+    const [dismissedMcpBySession, setDismissedMcpBySession] = createSignal(new Map<string, Set<string>>())
+    const mcpUsedCountsBySession = new Map<string, Map<string, number>>()
+    const retryingMcpBySession = new Map<string, Set<string>>()
     const [fileSamples, setFileSamples] = createSignal(new Map<string, readonly string[] | undefined>())
     const sampling = new Map<string, AbortController>()
     const backfilled = new Set<string>()
@@ -311,6 +321,30 @@ export default definePlugin({
       })
     }
 
+    const applyInvokingMcp = (sessionID: string, invoking: Set<string>) => {
+      if (disposed || deletedSessions.has(sessionID)) return
+      setInvokingMcpBySession((current) => {
+        const previous = current.get(sessionID)
+        if (previous && previous.size === invoking.size && [...invoking].every((name) => previous.has(name))) return current
+        const next = new Map(current)
+        if (invoking.size === 0) next.delete(sessionID)
+        else next.set(sessionID, invoking)
+        return next
+      })
+    }
+
+    const applyUsedMcp = (sessionID: string, used: Set<string>) => {
+      if (disposed || deletedSessions.has(sessionID)) return
+      setUsedMcpBySession((current) => {
+        const previous = current.get(sessionID)
+        if (previous && previous.size === used.size && [...used].every((name) => previous.has(name))) return current
+        const next = new Map(current)
+        if (used.size === 0) next.delete(sessionID)
+        else next.set(sessionID, used)
+        return next
+      })
+    }
+
     const resetInvoking = (sessionID: string) => {
       setInvokingBySession((current) => {
         if (!current.has(sessionID)) return current
@@ -318,6 +352,53 @@ export default definePlugin({
         next.delete(sessionID)
         return next
       })
+      setInvokingMcpBySession((current) => {
+        if (!current.has(sessionID)) return current
+        const next = new Map(current)
+        next.delete(sessionID)
+        return next
+      })
+    }
+
+    type DismissedSetter = Setter<Map<string, Set<string>>>
+    const dismissKey = (setter: DismissedSetter, sessionID: string, key: string) => {
+      if (disposed || deletedSessions.has(sessionID)) return
+      setter((current) => {
+        const keys = current.get(sessionID)
+        if (keys?.has(key)) return current
+        const next = new Map(current)
+        next.set(sessionID, new Set(keys).add(key))
+        return next
+      })
+    }
+    const undismissKeys = (setter: DismissedSetter, sessionID: string, keysToRemove: Iterable<string>) => {
+      const remove = new Set(keysToRemove)
+      if (remove.size === 0) return
+      setter((current) => {
+        const keys = current.get(sessionID)
+        if (!keys) return current
+        const nextKeys = new Set(keys)
+        let changed = false
+        for (const key of remove) if (nextKeys.delete(key)) changed = true
+        if (!changed) return current
+        const next = new Map(current)
+        if (nextKeys.size === 0) next.delete(sessionID)
+        else next.set(sessionID, nextKeys)
+        return next
+      })
+    }
+    const clearDismissedSession = (setter: DismissedSetter, sessionID: string) => {
+      setter((current) => {
+        if (!current.has(sessionID)) return current
+        const next = new Map(current)
+        next.delete(sessionID)
+        return next
+      })
+    }
+    const resetDismissed = (sessionID: string) => {
+      clearDismissedSession(setDismissedSkillsBySession, sessionID)
+      clearDismissedSession(setDismissedMcpBySession, sessionID)
+      mcpUsedCountsBySession.delete(sessionID)
     }
 
     const resetLoaded = (sessionID: string) => {
@@ -330,6 +411,13 @@ export default definePlugin({
         next.delete(sessionID)
         return next
       })
+      setUsedMcpBySession((current) => {
+        if (!current.has(sessionID)) return current
+        const next = new Map(current)
+        next.delete(sessionID)
+        return next
+      })
+      resetDismissed(sessionID)
     }
 
     const applyLoads = (sessionID: string, state: ReturnType<typeof extractSkillLoadState>) => {
@@ -603,7 +691,7 @@ export default definePlugin({
     ctx.keymap.layer(() => ({
       mode: "global",
       commands: [{
-        id: "opencode-skills-tui.sider",
+        id: "opencode-skills-mcp-tui.sider",
         title: "Skills Sidebar",
         description: "Configure the skills sidebar",
         group: "Skills",
@@ -614,7 +702,7 @@ export default definePlugin({
     }))
 
     const unregisterSlot = ctx.ui.slot({
-      append: "sidebar.content",
+      prepend: "sidebar.content",
       render: (input) => {
         const session = createMemo(() => ctx.data.session.get(input.sessionID))
         createEffect(() => {
@@ -624,6 +712,7 @@ export default definePlugin({
           void refreshSkills({ directory: location.directory, workspaceID: location.workspaceID })
         })
         const panel = createMemo(() => skillsView(input.sessionID, settings().scope, loadedBySession().get(input.sessionID) ?? EMPTY_LOADED_SKILLS))
+        const mcpServers = createMemo(() => ctx.data.location.mcp?.server?.list(session()?.location) ?? [])
         createEffect(() => {
           const location = session()?.location
           const token = settings().token
@@ -635,36 +724,111 @@ export default definePlugin({
         // input and the message window instead of relying on claim re-renders.
         createEffect(() => {
           const messages = ctx.data.session.message.list(input.sessionID)
+          // Track the reactive MCP server catalog so renamed/added servers re-match tool names.
+          const serverNames = mcpServers().map((server) => server.name)
+          const invokingSkills = extractInvokingSkillIDs(messages)
           applyLoads(input.sessionID, extractSkillLoadState(messages))
-          applyInvoking(input.sessionID, extractInvokingSkillIDs(messages))
+          applyInvoking(input.sessionID, invokingSkills)
+          undismissKeys(setDismissedSkillsBySession, input.sessionID, invokingSkills)
+          const invokingMcp = extractInvokingMcpServers(messages, serverNames)
+          applyInvokingMcp(input.sessionID, invokingMcp)
+          undismissKeys(setDismissedMcpBySession, input.sessionID, invokingMcp)
+          const usedCounts = extractUsedMcpCallCounts(messages, serverNames)
+          applyUsedMcp(input.sessionID, new Set(usedCounts.keys()))
+          const previousCounts = mcpUsedCountsBySession.get(input.sessionID)
+          const newlySettled: string[] = []
+          for (const [name, count] of usedCounts) {
+            if (count > (previousCounts?.get(name) ?? 0)) newlySettled.push(name)
+          }
+          if (usedCounts.size === 0) mcpUsedCountsBySession.delete(input.sessionID)
+          else mcpUsedCountsBySession.set(input.sessionID, new Map(usedCounts))
+          if (newlySettled.length > 0) undismissKeys(setDismissedMcpBySession, input.sessionID, newlySettled)
           ensureBackfill(input.sessionID)
         })
 
         return (
-          <Show when={settings().switch === "on"}><SkillsPanel
-            skills={() => panel().skills}
-            modelVisibleCount={() => panel().modelVisibleCount}
-            registeredCount={() => panel().registeredCount}
-            scope={() => settings().scope}
-            showState={() => settings().state === "on"}
-            tokenMode={() => settings().token}
-            emptyMessage={() => panel().emptyMessage}
-            loadedIDs={() => loadedBySession().get(input.sessionID) ?? EMPTY_LOADED_SKILLS}
-            invokingIDs={() => invokingBySession().get(input.sessionID) ?? EMPTY_INVOKING_SKILLS}
-            theme={() => ctx.theme}
-            themeMode={() => ctx.themeMode}
-            collapsed={() => ui.collapsed}
-            onToggle={toggleCollapsed}
-            onSkillClick={(skill, button) => {
-              const click = (["left-click", "middle-click", "right-click"] as const)[button]
-              if (settings().mention === click) {
-                const location = session()?.location
-                if (location) insertSkill(skill, location)
-              } else if (settings().preview === click) {
-                openSkillPreview(skill, session()?.location ?? ctx.location ?? ctx.data.location.default())
-              }
-            }}
-          /></Show>
+          <box flexDirection="column" gap={1}>
+            <Show when={mcpServers().length > 0}>
+              <McpPanel
+                ctx={ctx}
+                servers={mcpServers}
+                invoking={() => invokingMcpBySession().get(input.sessionID) ?? EMPTY_MCP_SERVERS}
+                used={() => usedMcpBySession().get(input.sessionID) ?? EMPTY_MCP_SERVERS}
+                dismissed={() => dismissedMcpBySession().get(input.sessionID) ?? EMPTY_DISMISSED_IDS}
+                onServerClick={(server) => {
+                  const sessionID = input.sessionID
+                  const used = usedMcpBySession().get(sessionID)?.has(server.name) ?? false
+                  const invoking = invokingMcpBySession().get(sessionID)?.has(server.name) ?? false
+                  const dismissed = dismissedMcpBySession().get(sessionID)?.has(server.name) ?? false
+                  if (used && !invoking && !dismissed) dismissKey(setDismissedMcpBySession, sessionID, server.name)
+                }}
+                onManageServers={() => {
+                  if (disposed) return
+                  ctx.keymap.dispatch("mcp.list")
+                }}
+                onServerRetry={(server) => {
+                  if (disposed || (server.status.status !== "failed" && server.status.status !== "disabled")) return
+                  const sessionID = input.sessionID
+                  const location = session()?.location
+                  if (!location) return
+                  let retrying = retryingMcpBySession.get(sessionID)
+                  if (!retrying) {
+                    retrying = new Set()
+                    retryingMcpBySession.set(sessionID, retrying)
+                  }
+                  if (retrying.has(server.name)) return
+                  retrying.add(server.name)
+                  void ctx.client.mcp.connect({ server: server.name, location: { directory: location.directory } })
+                    .catch((error) => {
+                      if (disposed) return
+                      ctx.ui.toast.show({
+                        variant: "error",
+                        title: "MCP",
+                        message: `Failed to reconnect MCP server ${server.name}: ${error instanceof Error ? error.message : String(error)}`,
+                        duration: 5000,
+                      })
+                    })
+                    .finally(() => {
+                      const active = retryingMcpBySession.get(sessionID)
+                      active?.delete(server.name)
+                      if (active && active.size === 0) retryingMcpBySession.delete(sessionID)
+                    })
+                }}
+                theme={() => ctx.theme}
+                themeMode={() => ctx.themeMode}
+              />
+            </Show>
+            <Show when={settings().switch === "on"}><SkillsPanel
+              skills={() => panel().skills}
+              modelVisibleCount={() => panel().modelVisibleCount}
+              registeredCount={() => panel().registeredCount}
+              scope={() => settings().scope}
+              showState={() => settings().state === "on"}
+              tokenMode={() => settings().token}
+              emptyMessage={() => panel().emptyMessage}
+              loadedIDs={() => loadedBySession().get(input.sessionID) ?? EMPTY_LOADED_SKILLS}
+              invokingIDs={() => invokingBySession().get(input.sessionID) ?? EMPTY_INVOKING_SKILLS}
+              dismissedIDs={() => dismissedSkillsBySession().get(input.sessionID) ?? EMPTY_DISMISSED_IDS}
+              theme={() => ctx.theme}
+              themeMode={() => ctx.themeMode}
+              collapsed={() => ui.collapsed}
+              onToggle={toggleCollapsed}
+              onSkillClick={(skill, button) => {
+                const sessionID = input.sessionID
+                const loaded = loadedBySession().get(sessionID)?.has(skill.id) ?? false
+                const invoking = invokingBySession().get(sessionID)?.has(skill.id) ?? false
+                const dismissed = dismissedSkillsBySession().get(sessionID)?.has(skill.id) ?? false
+                if (loaded && !invoking && !dismissed) dismissKey(setDismissedSkillsBySession, sessionID, skill.id)
+                const click = (["left-click", "middle-click", "right-click"] as const)[button]
+                if (settings().mention === click) {
+                  const location = session()?.location
+                  if (location) insertSkill(skill, location)
+                } else if (settings().preview === click) {
+                  openSkillPreview(skill, session()?.location ?? ctx.location ?? ctx.data.location.default())
+                }
+              }}
+            /></Show>
+          </box>
         )
       },
     })

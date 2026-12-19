@@ -288,7 +288,7 @@ function streamingSkillID(input: string): string | undefined {
 }
 
 /**
- * Exact skill IDs whose skill-tool call is still streaming or running.
+ * Exact skill IDs whose skill-tool call is still streaming, running, or pending.
  * Running calls already carry structured input; streaming ones may carry a
  * partial JSON string, so only a complete id string is trusted.
  */
@@ -303,7 +303,7 @@ export function extractMessageInvokingSkills(message: unknown): string[] {
       state?: { status?: unknown; input?: unknown }
     }
     if (s.type !== "tool" || s.name !== "skill" || !s.state) continue
-    if (s.state.status !== "running" && s.state.status !== "streaming") continue
+    if (s.state.status !== "running" && s.state.status !== "streaming" && s.state.status !== "pending") continue
     let id: unknown
     if (typeof s.state.input === "string") id = streamingSkillID(s.state.input)
     else if (s.state.input && typeof s.state.input === "object") {

@@ -6,6 +6,7 @@ import type { MouseEvent, ThemeMode } from "@opentui/core"
 import type { ResolvedTheme } from "@opencode/theme/tui"
 import type { SkillDisplayMode, SkillSummary, SkillTokenMode } from "../skill-data"
 import { estimateSkillTokens, estimateSkillListingTotal, formatTokenCount, sortSkillsByLoaded } from "../skill-data"
+import { ActivityIndicator } from "./activity-spinner"
 
 const DEFAULT_VISIBLE_SKILLS = 5
 
@@ -21,6 +22,8 @@ export interface SkillsPanelProps {
   loadedIDs: Accessor<Set<string>>
   /** IDs invoked in the current active turn; shown with a green dot and pinned first. */
   invokingIDs: Accessor<Set<string>>
+  /** Loaded IDs whose used star was dismissed by clicking the row in this session. */
+  dismissedIDs: Accessor<ReadonlySet<string>>
   emptyMessage: Accessor<string>
   theme: Accessor<ResolvedTheme>
   themeMode: Accessor<ThemeMode>
@@ -102,6 +105,7 @@ export function SkillsPanel(props: SkillsPanelProps) {
             {(skill) => {
               const loaded = () => props.loadedIDs().has(skill.id)
               const invoking = () => props.invokingIDs().has(skill.id)
+              const used = () => loaded() && !props.dismissedIDs().has(skill.id)
               const color = () => loaded() || invoking()
                 ? normalColor()
                 : skill.modelVisible === false ? props.theme().text.muted : normalColor()
@@ -117,12 +121,11 @@ export function SkillsPanel(props: SkillsPanelProps) {
 
               return (
                 <box id={`skills-panel.${skill.id}`} width="100%" flexDirection="row" columnGap={1} onMouseUp={onRowMouseUp}>
-                  <text
-                    flexShrink={0}
-                    fg={invoking() ? activeColor() : color()}
-                  >
-                    {"•"}
-                  </text>
+                  <ActivityIndicator
+                    active={invoking}
+                    used={used}
+                    color={() => invoking() ? activeColor() : color()}
+                  />
                   {/* Numeric height resets flexShrink; restore it afterwards. */}
                   <text
                     flexGrow={1}

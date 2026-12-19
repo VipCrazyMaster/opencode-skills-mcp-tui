@@ -14,6 +14,7 @@ import type { Plugin } from "@opencode/plugin/tui"
 import { PluginContextProvider } from "@opencode/plugin/tui"
 import type { KeymapLayer } from "@opencode/plugin/tui/context"
 import { estimateSkillTokens, estimateSkillListingTotal, formatTokenCount } from "../src/skill-data"
+import { ActivityIndicator, SPINNER_FRAMES, SPINNER_INTERVAL_MS, USED_COLOR, USED_GLYPH } from "../src/components/activity-spinner"
 
 const { default: plugin } = await import(process.env.PLUGIN_TEST_ENTRY ?? "../src/tui")
 
@@ -23,6 +24,12 @@ const previewStatsLabel = (chars: number, skill: Parameters<typeof estimateSkill
 const tokenLabel = (tokens: number | undefined) => tokens === undefined ? "-" : `~${formatTokenCount(tokens)} tok`
 
 const white = RGBA.fromHex("#ffffff")
+const DOT_CHARS = ["•", USED_GLYPH, ...SPINNER_FRAMES]
+/** Loaded/invoked rows in an active turn animate; normalize frames for layout/state assertions. */
+const normalizeDots = (text: string) => [...text].map((char) => DOT_CHARS.includes(char) ? "•" : char).join("")
+const isDotText = (text: string) => DOT_CHARS.some((char) => text.includes(char))
+const dotSpanOf = (spans: any[]) => spans.find((span) => isDotText(span.text))!
+const dotCharOf = (spans: any[]) => DOT_CHARS.find((char) => dotSpanOf(spans).text.includes(char))!
 
 /** Plugin context stand-in; tests override only what they assert on. */
 const makeContext = (overrides: {
@@ -35,8 +42,10 @@ const makeContext = (overrides: {
   agentSync?: (location: any) => Promise<void>
   session?: (sessionID: string) => any
   agents?: (location: any) => any[] | undefined
+  mcpServers?: (location?: any) => unknown[]
   messageList?: (input: any) => Promise<any>
   fileList?: (input: any, options?: any) => Promise<any>
+  mcpConnect?: (input: any) => Promise<void>
   toastShow?: (options: any) => void
   clearSelection?: () => void
   on?: (name: string, callback: (event: any) => void) => () => void
@@ -92,7 +101,7 @@ const makeContext = (overrides: {
       hue: { accent: { 200: white }, interactive: { 200: white } },
       categorical: [{ 200: white }],
       background: { base: white, action: { primary: { focused: white } } },
-      text: { base: white, muted: white, feedback: { success: { base: white }, error: { base: RGBA.fromHex("#ff5555") } } },
+      text: { base: white, muted: white, feedback: { success: { base: white }, error: { base: RGBA.fromHex("#ff5555") }, warning: { base: RGBA.fromHex("#ffaa00") } } },
       markdown: {
         text: white, heading: white, strong: white, emphasis: white,
         listItem: white, blockQuote: white, code: white, link: white, linkText: white,
@@ -102,6 +111,7 @@ const makeContext = (overrides: {
     client: {
       message: { list: overrides.messageList ?? (async () => ({ data: [], cursor: {} })) },
       file: { list: overrides.fileList ?? (async () => ({ location: context.location, data: [] })) },
+      mcp: { connect: overrides.mcpConnect ?? (async () => {}) },
     },
     keymap: { layer: () => {}, commands: () => [], dispatch: () => {}, ...overrides.keymap },
     data: {
@@ -115,6 +125,9 @@ const makeContext = (overrides: {
         agent: {
           sync: async (location: any) => { await overrides.agentSync?.(location) },
           list: (location: any) => overrides.agents ? overrides.agents(location) : defaultAgents,
+        },
+        mcp: {
+          server: { list: (location?: any) => overrides.mcpServers?.(location) ?? [] },
         },
       },
       on: (name: string, callback: (event: any) => void) => overrides.on?.(name, (event) => {
@@ -282,7 +295,7 @@ async function withSider(
     command.run(undefined, event)
   }
   view.renderer.keyInput.on("keypress", onKey)
-  const open = () => context.keymap.dispatch("opencode-skills-tui.sider")
+  const open = () => context.keymap.dispatch("opencode-skills-mcp-tui.sider")
   // A bare ESC is an ambiguous sequence prefix; let its parser deadline expire.
   const escape = () => view.mockInput.pressKeys(["ESCAPE"], 100)
   const change = async (setting: string, direction: "left" | "right" | "enter" = "right") => {
@@ -1298,14 +1311,14 @@ test("direct activation refreshes the real host message cache without bypassing 
       // The host omits this event; the plugin must refresh the authoritative messages.
       expect(data.session.message.list("session-1")).toEqual([])
       events.get(activation.type)!(activation)
-      await view.waitForFrame((frame) => frame.includes("Skills (1 loaded)") && frame.includes("• Manual"))
+      await view.waitForFrame((frame) => frame.includes("Skills (1 loaded)") && normalizeDots(frame).includes("• Manual"))
       history.push({ id: "msg_compacted", type: "compaction", status: "completed", text: "Manual mentioned in summary", recent: "", time: { created: 3, completed: 4 } })
       // Even a late direct-activation notification cannot resurrect a pre-compaction load.
       events.get(activation.type)!(activation)
       await view.waitForFrame((frame) => frame.includes("Skills (0 loaded)") && frame.includes("No skills loaded"))
       history.push({ id: "msg_reloaded", type: "skill", skill: "manual", name: "Manual", text: "Manual body", time: { created: 5 } })
       events.get(activation.type)!({ ...activation, id: "evt_reloaded", created: 5 })
-      await view.waitForFrame((frame) => frame.includes("Skills (1 loaded)") && frame.includes("• Manual"))
+      await view.waitForFrame((frame) => frame.includes("Skills (1 loaded)") && normalizeDots(frame).includes("• Manual"))
     })
     expect(events.size).toBe(0)
   } finally { disposeData() }
@@ -1335,13 +1348,13 @@ test("restart backfill restores only current-stage hidden rows and keeps session
       get sessionID() { return sessionID() },
     }), { width: 60, height: 12 })
     try {
-      await view.waitForFrame((frame) => frame.includes("Skills (1 loaded · 1 visible)") && frame.includes("• beta"))
+      await view.waitForFrame((frame) => frame.includes("Skills (1 loaded · 1 visible)") && normalizeDots(frame).includes("• beta"))
       expect(view.captureCharFrame().indexOf("beta")).toBeLessThan(view.captureCharFrame().indexOf("alpha"))
       setSessionID("session-b")
-      await view.waitForFrame((frame) => frame.includes("Skills (1 loaded · 1 visible)") && frame.includes("• alpha") && !frame.includes("• beta"))
-      expect(view.captureCharFrame()).not.toContain("• beta")
+      await view.waitForFrame((frame) => frame.includes("Skills (1 loaded · 1 visible)") && normalizeDots(frame).includes("• alpha") && !normalizeDots(frame).includes("• beta"))
+      expect(normalizeDots(view.captureCharFrame())).not.toContain("• beta")
       setSessionID("session-a")
-      await view.waitForFrame((frame) => frame.includes("Skills (1 loaded · 1 visible)") && frame.includes("• beta"))
+      await view.waitForFrame((frame) => frame.includes("Skills (1 loaded · 1 visible)") && normalizeDots(frame).includes("• beta"))
       expect(calls).toEqual(["session-a", "session-b"])
     } finally {
       cleanup()
@@ -1381,8 +1394,8 @@ test("compaction invalidates a slow old-stage backfill but keeps a new load arri
     await Bun.sleep(0)
     await view.flush()
     expect(view.captureCharFrame()).toContain("Skills (1 loaded · 0 visible)")
-    expect(view.captureCharFrame()).toContain("• beta")
-    expect(view.captureCharFrame()).not.toContain("• alpha")
+    expect(normalizeDots(view.captureCharFrame())).toContain("• beta")
+    expect(view.captureCharFrame()).not.toContain("alpha")
     expect(calls).toBe(2)
   })
 })
@@ -1415,13 +1428,13 @@ test("a successful compaction in an inactive session removes only that session's
     events.get("session.compaction.ended")!({ data: { sessionID: "session-b" } })
     await view.flush()
     expect(view.captureCharFrame()).toContain("Skills (1 loaded · 0 visible)")
-    expect(view.captureCharFrame()).toContain("• alpha")
+    expect(normalizeDots(view.captureCharFrame())).toContain("• alpha")
     setSessionID("session-b")
     await view.waitForFrame((frame) => frame.includes("Skills (0 loaded · 0 visible)"))
-    expect(view.captureCharFrame()).not.toContain("• alpha")
+    expect(view.captureCharFrame()).not.toContain("alpha")
     setSessionID("session-a")
     await view.waitForFrame((frame) => frame.includes("Skills (1 loaded · 0 visible)"))
-    expect(view.captureCharFrame()).toContain("• alpha")
+    expect(normalizeDots(view.captureCharFrame())).toContain("• alpha")
   } finally {
     cleanup()
     view.renderer.destroy()
@@ -1817,11 +1830,17 @@ test("unloaded visible skills stay black or white when theme text matches the lo
       setMode(nextMode)
       await view.flush()
       const normal = RGBA.fromHex(nextMode === "light" ? "#000000" : "#ffffff")
-      for (const [id, name, color] of [["alpha", "Alpha", normal], ["beta", "Beta", normal], ["gamma", "Gamma", muted], ["delta", "Delta", normal]] as const) {
+      const used = RGBA.fromHex(USED_COLOR)
+      for (const [id, name, color, dotColor] of [
+        ["alpha", "Alpha", normal, normal],
+        ["beta", "Beta", normal, used],
+        ["gamma", "Gamma", muted, muted],
+        ["delta", "Delta", normal, used],
+      ] as const) {
         const row = view.renderer.root.findDescendantById(`skills-panel.${id}`)!
         const spans = view.captureSpans().lines[row.y].spans
         expect(spans.find((span) => span.text.includes(name))!.fg.equals(color)).toBe(true)
-        expect(spans.find((span) => span.text.includes("•"))!.fg.equals(color)).toBe(true)
+        expect(spans.find((span) => isDotText(span.text))!.fg.equals(dotColor)).toBe(true)
         expect(spans.find((span) => span.text.includes("tok"))!.fg.equals(muted)).toBe(true)
       }
       const header = view.captureSpans().lines[0].spans
@@ -1871,8 +1890,9 @@ test("loaded rows match the theme picker selection, not accent or agent colors; 
     expect(foreground("(").equals(context.theme.text.muted)).toBe(true)
     expect(foreground("1 loaded · 2 visible").equals(context.theme.text.muted)).toBe(true)
     expect(foreground("beta").equals(white)).toBe(true)
-    const bulletColor = () => view.captureSpans().lines[1].spans.find((span) => span.text.includes("•"))!.fg
-    expect(bulletColor().equals(white)).toBe(true)
+    const usedDotColor = () => view.captureSpans().lines[1].spans.find((span) => isDotText(span.text))!.fg
+    const usedBlue = RGBA.fromHex(USED_COLOR)
+    expect(usedDotColor().equals(usedBlue)).toBe(true)
     expect(foreground("alpha").equals(white)).toBe(true)
     setColor(blue)
     await view.flush()
@@ -1881,12 +1901,12 @@ test("loaded rows match the theme picker selection, not accent or agent colors; 
     expect(foreground("(").equals(context.theme.text.muted)).toBe(true)
     expect(foreground("1 loaded · 2 visible").equals(context.theme.text.muted)).toBe(true)
     expect(foreground("beta").equals(RGBA.fromHex("#000000"))).toBe(true)
-    expect(bulletColor().equals(RGBA.fromHex("#000000"))).toBe(true)
+    expect(usedDotColor().equals(usedBlue)).toBe(true)
     expect(foreground("alpha").equals(RGBA.fromHex("#000000"))).toBe(true)
     setAgentColor(RGBA.fromHex("#70b48f"))
     await view.flush()
     expect(foreground("beta").equals(RGBA.fromHex("#000000"))).toBe(true)
-    expect(bulletColor().equals(RGBA.fromHex("#000000"))).toBe(true)
+    expect(usedDotColor().equals(usedBlue)).toBe(true)
     await view.mockMouse.click(4, 0)
     await view.waitForFrame((frame) => frame.includes("▶ Skills (1 loaded · 2 visible)"))
     expect(foreground("Skills").equals(RGBA.fromHex("#000000"))).toBe(true)
@@ -1969,20 +1989,20 @@ test("successful hidden loads retain one highlighted row per loaded ID, even aft
   Object.assign(context.theme.background.action.primary, { focused: purple })
   context.theme.text.muted = RGBA.fromHex("#8b949e")
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) => frame.includes("• loaded") && frame.includes("2 more"))
+    await view.waitForFrame((frame) => normalizeDots(frame).includes("• loaded") && frame.includes("2 more"))
     await Bun.sleep(0) // Allow the history backfill to settle too.
     await view.flush()
     const moreRow = view.captureCharFrame().split("\n").findIndex((line) => line.includes("2 more"))
     const more = view.renderer.root.findDescendantById("skills-panel.more")!
     if (moreRow !== more.y) throw new Error("more row mismatch " + moreRow + " " + more.y)
     await view.mockMouse.click(4, moreRow)
-    await view.waitForFrame((next) => next.includes("no-description") && next.includes("• visible"))
+    await view.waitForFrame((next) => next.includes("no-description") && normalizeDots(next).includes("• visible"))
     const frame = view.captureCharFrame()
     const highlightedRows = () => view.captureSpans().lines.slice(1)
-      .filter((line) => line.spans.some((span) => span.text.includes("•") && span.fg.equals(purple)))
+      .filter((line) => line.spans.some((span) => isDotText(span.text) && span.fg.equals(purple)))
     const mutedRows = () => view.captureSpans().lines.slice(1)
-      .filter((line) => line.spans.some((span) => span.text.includes("•") && span.fg.equals(context.theme.text.muted)))
-    expect(frame.split("\n").map((line) => line.trim()).filter((line) => line.startsWith("•"))).toEqual([
+      .filter((line) => line.spans.some((span) => isDotText(span.text) && span.fg.equals(context.theme.text.muted)))
+    expect(normalizeDots(frame).split("\n").map((line) => line.trim()).filter((line) => line.startsWith("•"))).toEqual([
       "• loaded", "• another-project-id", "• denied", "• disabled", "• manual-name", "• no-description", "• visible",
     ])
     expect((frame.split("\n").slice(1).join("\n").match(/visible/g) ?? []).length).toBe(1)
@@ -2005,11 +2025,11 @@ test("successful hidden loads retain one highlighted row per loaded ID, even aft
     context.data.location.skill.invalidate(context.location)
     await context.data.location.skill.sync(context.location)
     await view.mockMouse.click(4, 0)
-    await view.waitForFrame((frame) => frame.includes("• manual"))
+    await view.waitForFrame((frame) => normalizeDots(frame).includes("• manual"))
     expect(view.captureCharFrame()).toContain("▼ Skills (6 loaded · 0 visible)")
     expect(highlightedRows().length).toBe(0)
     expect(mutedRows().length).toBe(0)
-    expect(view.captureCharFrame()).not.toContain("• visible")
+    expect(normalizeDots(view.captureCharFrame())).not.toContain("• visible")
     expect(view.captureCharFrame()).not.toContain("No model-visible skills")
     expect(view.captureCharFrame()).not.toContain(" tok")
     setMessages([...messages(), { id: "msg_compact", type: "compaction", status: "completed" }])
@@ -2019,7 +2039,7 @@ test("successful hidden loads retain one highlighted row per loaded ID, even aft
     expect(mutedRows().length).toBe(0)
     setMessages([...messages(), { type: "user", skills: [{ id: "manual" }, { id: "manual" }] }])
     await view.waitForFrame((frame) => frame.includes("Skills (1 loaded · 0 visible)"))
-    expect(view.captureCharFrame()).toContain("• manual")
+    expect(normalizeDots(view.captureCharFrame())).toContain("• manual")
     expect(highlightedRows().length).toBe(0)
     expect(mutedRows().length).toBe(0)
     expect(view.captureCharFrame()).not.toContain(" tok")
@@ -2046,10 +2066,16 @@ test.each(["tool", "attachment", "direct"])("hidden skills appear only after a s
     const success = source === "tool" ? tool("completed") : source === "attachment"
       ? { type: "user", skills: [{ id: skill.id }] } : { type: "skill", skill: skill.id }
     setMessages([...messages(), success, success])
-    await view.waitForFrame((frame) => frame.includes("• Hidden"))
+    await view.waitForFrame((frame) => normalizeDots(frame).includes("• Hidden"))
     expect(view.captureCharFrame()).toContain("Skills (1 loaded · 0 visible)")
     const row = view.captureSpans().lines[1].spans
-    expect(row.find((span) => span.text.includes("•"))!.fg.equals(white)).toBe(true)
+    const dotSpan = row.find((span) => isDotText(span.text))!
+    if (SPINNER_FRAMES.some((frame) => dotSpan.text.includes(frame))) {
+      expect(dotSpan.fg.equals(white)).toBe(true)
+    } else {
+      expect(dotSpan.text).toBe(USED_GLYPH)
+      expect(dotSpan.fg.equals(RGBA.fromHex(USED_COLOR))).toBe(true)
+    }
     expect(row.find((span) => span.text.includes(skill.name))!.fg.equals(white)).toBe(true)
     const before = JSON.stringify({ skill, messages: messages() })
     await view.mockMouse.click(4, 1)
@@ -2081,15 +2107,15 @@ test("loaded counts only displayed rows while the registry is pending or the age
       expect(view.captureCharFrame()).not.toContain("• Manual")
       pending.resolve()
       await view.waitForFrame((frame) => frame.includes("Skills (1 loaded · 0 visible)"))
-      expect(view.captureCharFrame()).toContain("• Manual")
+      expect(normalizeDots(view.captureCharFrame())).toContain("• Manual")
       setAgentID("missing-agent")
       await view.flush()
       expect(view.captureCharFrame()).toContain("Skills (0 loaded · 0 visible)")
       expect(view.captureCharFrame()).toContain("Agent unavailable: missing-agent")
-      expect(view.captureCharFrame()).not.toContain("• Manual")
+      expect(view.captureCharFrame()).not.toContain("Manual")
       setAgentID("build")
       await view.waitForFrame((frame) => frame.includes("Skills (1 loaded · 0 visible)"))
-      expect(view.captureCharFrame()).toContain("• Manual")
+      expect(normalizeDots(view.captureCharFrame())).toContain("• Manual")
     } finally { pending.resolve() }
   })
 })
@@ -2268,7 +2294,7 @@ test("preview Markdown exposes HTTP links through native renderer hit testing", 
 test.each([false, true])("Skills Sidebar groups clear setting labels without search, preserving keys and arrow/Enter cycling (Kitty: %s)", async (kittyKeyboard) => {
   const context = makeContext({ skills: () => [{ id: "one", name: "One", description: "One" }] })
   await withSider(context, async (view, host) => {
-    const command = context.keymap.commands().find((command) => command.id === "opencode-skills-tui.sider")!
+    const command = context.keymap.commands().find((command) => command.id === "opencode-skills-mcp-tui.sider")!
     expect(command.slash).toEqual({ name: "skills-sidebar" })
     expect(command.palette).toBe(true)
     expect(command.description).toBe("Configure the skills sidebar")
@@ -2355,7 +2381,7 @@ test.each([false, true])("Skills Sidebar groups clear setting labels without sea
     expect(view.captureCharFrame()).toContain(" tok")
     expect(host.prompt.plainText).toBe("keep @file ")
     expect(host.submits()).toBe(0)
-    expect(host.dispatches.every((id) => id === "opencode-skills-tui.sider")).toBe(true)
+    expect(host.dispatches.every((id) => id === "opencode-skills-mcp-tui.sider")).toBe(true)
   }, { kittyKeyboard })
 })
 
@@ -2513,19 +2539,19 @@ test("Show sidebar only hides the panel; Display scope retains loaded IDs and cu
     await view.waitForFrame((frame) => frame.includes("• No desc") && frame.includes("• Visible"))
     expect(view.captureCharFrame()).toContain("Skills (1 loaded · 3 registered)")
     await host.change("scope")
-    await view.waitForFrame((frame) => frame.includes("• Manual") && !frame.includes("• Visible"))
+    await view.waitForFrame((frame) => normalizeDots(frame).includes("• Manual") && !frame.includes("• Visible"))
     expect(view.captureCharFrame()).toContain("Skills (1 loaded)")
     await host.change("switch")
     expect(view.captureCharFrame()).not.toContain("Skills")
     expect(host.prompt.plainText).toBe("keep @file ")
     setMessages([...messages(), { type: "skill", skill: "removed-definition" }])
     await host.change("switch", "left")
-    await view.waitForFrame((frame) => frame.includes("Skills (2 loaded)") && frame.includes("• removed-definition"))
-    const highlightedRows = () => view.captureSpans().lines.filter((line) => line.spans.some((span) => span.text.includes("•") && span.fg.equals(context.theme.surface("dialog").background.action.primary.focused)))
+    await view.waitForFrame((frame) => frame.includes("Skills (2 loaded)") && normalizeDots(frame).includes("• removed-definition"))
+    const highlightedRows = () => view.captureSpans().lines.filter((line) => line.spans.some((span) => isDotText(span.text) && span.fg.equals(context.theme.surface("dialog").background.action.primary.focused)))
     expect(highlightedRows().length).toBe(0)
     setMessages([...messages(), { id: "compact", type: "compaction", status: "running" }])
     await view.flush()
-    expect(view.captureCharFrame()).toContain("• Manual")
+    expect(normalizeDots(view.captureCharFrame())).toContain("• Manual")
     setMessages([...messages(), { id: "compact-failed", type: "compaction", status: "failed" }])
     await view.flush()
     expect(view.captureCharFrame()).toContain("2 loaded")
@@ -2533,14 +2559,14 @@ test("Show sidebar only hides the panel; Display scope retains loaded IDs and cu
     await view.waitForFrame((frame) => frame.includes("Skills (0 loaded)") && frame.includes("No skills loaded"))
     expect(highlightedRows().length).toBe(0)
     setMessages([...messages(), { type: "user", skills: [{ id: "manual" }] }])
-    await view.waitForFrame((frame) => frame.includes("Skills (1 loaded)") && frame.includes("• Manual"))
+    await view.waitForFrame((frame) => frame.includes("Skills (1 loaded)") && normalizeDots(frame).includes("• Manual"))
     expect(highlightedRows().length).toBe(0)
     await host.change("scope", "left")
-    await view.waitForFrame((frame) => frame.includes("• Manual") && frame.includes("• Visible"))
+    await view.waitForFrame((frame) => normalizeDots(frame).includes("• Manual") && frame.includes("• Visible"))
     expect(view.captureCharFrame()).toContain("• No desc")
     await host.change("scope", "left")
     setMessages([...messages(), { id: "compact-again", type: "compaction", status: "completed" }])
-    await view.waitForFrame((frame) => frame.includes("• Visible") && !frame.includes("• Manual"))
+    await view.waitForFrame((frame) => normalizeDots(frame).includes("• Visible") && !normalizeDots(frame).includes("• Manual"))
     expect(host.submits()).toBe(0)
   })
 })
@@ -2718,7 +2744,7 @@ test("token totals sum only model-visible skills across scopes, loads and regist
     catalog = []
     context.data.location.skill.invalidate(context.location)
     await context.data.location.skill.sync(context.location)
-    await view.waitForFrame((frame) => frame.includes("• manual")) // definition gone: ID-only row, estimate unknown
+    await view.waitForFrame((frame) => normalizeDots(frame).includes("• manual")) // definition gone: ID-only row, estimate unknown
     expect(cell(view, "skills-panel.manual.tokens")).toBe("-")
     expect(cell(view, "skills-panel.total-tokens")).toBe("~0 tok")
     setMessages([...messages(), { id: "compact", type: "compaction", status: "completed" }])
@@ -3018,7 +3044,7 @@ test("mention of a loaded ID removed from the registry warns without inventing a
     toastShow: (toast) => toasts.push(toast),
   })
   await withSider(context, async (view, host) => {
-    await view.waitForFrame((frame) => frame.includes("• removed"))
+    await view.waitForFrame((frame) => normalizeDots(frame).includes("• removed"))
     await view.mockMouse.click(4, 1, 2)
     expect(toasts[0]?.message).toBe("Skill is no longer registered")
     expect(host.draft.skills).toEqual([])
@@ -3163,8 +3189,10 @@ test.each(["left-click", "middle-click", "right-click", "off"] as const)("sideba
       expect(host.dispatches.slice(-4)).toEqual(["prompt.skills", "dialog.select.home", "dialog.select.next", "dialog.select.submit"])
     } else expect(host.prompt.plainText).toBe("keep @file ")
     expect(host.draft.files).toEqual([{ uri: "file:///keep.txt" }])
-    expect(view.captureCharFrame()).toContain("Skills (0 loaded · 2 registered)")
-    expect(view.captureCharFrame()).not.toContain("Do not preview")
+    await view.flush()
+    const frame = view.captureCharFrame()
+    expect(frame).toContain("Skills (0 loaded · 2 registered)")
+    expect(frame).not.toContain("Do not preview")
     expect(host.submits()).toBe(0)
     expect(JSON.stringify(skills)).toBe(before)
   })
@@ -3211,7 +3239,7 @@ test("new terminals start expanded and show only five skills until expanded", as
   }, { width: 60, height: 16 })
 })
 
-test("skills invoked in the active turn show a green dot and pin first until the turn ends", async () => {
+test("skills invoked in the active turn show a green braille spinner and pin first until the turn ends", async () => {
   const [rev, setRev] = createSignal(0)
   const messages: any[] = [
     { type: "user", text: "go" },
@@ -3227,12 +3255,13 @@ test("skills invoked in the active turn show a green dot and pin first until the
       const node = view.renderer.root.findDescendantById("skills-panel.skillh")!
       return view.captureSpans().lines[node.y].spans
     }
-    const bullet = (list: any[]) => list.find((span) => span.text.includes("•"))!.fg
+    const dot = (list: any[]) => list.find((span) => isDotText(span.text))!.fg
     const nameColor = (list: any[]) => list.find((span) => span.text.includes("skillh"))!.fg
     await view.waitForFrame((frame) => frame.includes("skillh") && frame.includes("3 more"))
-    expect(view.captureCharFrame().split(String.fromCharCode(10))[1].trim()).toBe("• skillh")
+    const firstRow = () => view.captureCharFrame().split(String.fromCharCode(10))[1].trim()
+    expect(SPINNER_FRAMES.some((frame) => firstRow() === `${frame} skillh`)).toBe(true)
     let spans = spansOf()
-    expect(bullet(spans).equals(green)).toBe(true)
+    expect(dot(spans).equals(green)).toBe(true)
     expect(nameColor(spans).equals(white)).toBe(true)
 
     messages[1] = {
@@ -3245,15 +3274,842 @@ test("skills invoked in the active turn show a green dot and pin first until the
     setRev(1)
     await view.waitForFrame((frame) => frame.includes("1 loaded"))
     spans = spansOf()
-    expect(bullet(spans).equals(green)).toBe(true)
+    expect(dot(spans).equals(green)).toBe(true)
     expect(nameColor(spans).equals(white)).toBe(true)
+    expect(SPINNER_FRAMES.some((frame) => firstRow() === `${frame} skillh`)).toBe(true)
 
     messages.push({ type: "idle" })
     setRev(2)
-    await view.flush()
+    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} skillh`))
     spans = spansOf()
-    expect(bullet(spans).equals(white)).toBe(true)
+    expect(dot(spans).equals(RGBA.fromHex(USED_COLOR))).toBe(true)
     expect(nameColor(spans).equals(white)).toBe(true)
-    expect(view.captureCharFrame().split(String.fromCharCode(10))[1].trim()).toBe("• skillh")
+    expect(firstRow()).toBe(`${USED_GLYPH} skillh`)
   }, { width: 60, height: 16 })
+})
+
+test("MCP sidebar shows statuses, collapses over two servers with independent storage and opens no dialog", async () => {
+  const stored = new Map<string, any>()
+  const keys: string[] = []
+  let dialogShows = 0
+  const servers = [
+    { name: "alpha", status: { status: "connected" } },
+    { name: "beta", status: { status: "failed", error: "boom" } },
+    { name: "gamma", status: { status: "needs_auth", error: "auth" } },
+    { name: "delta", status: { status: "disabled" } },
+    { name: "epsilon", status: { status: "pending" } },
+  ]
+  const context = makeContext({
+    mcpServers: () => servers,
+    dialogShow: () => { dialogShows++ },
+    storage: {
+      store: (key: string, options: { initial: object }) => {
+        keys.push(key)
+        if (!stored.has(key)) stored.set(key, structuredClone(options.initial))
+        const [state, setState] = createStore(structuredClone(stored.get(key)))
+        return [state, async (update: (draft: any) => void) => {
+          const draft = structuredClone(stored.get(key))
+          update(draft)
+          stored.set(key, draft)
+          setState(draft)
+        }]
+      },
+    },
+  })
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes("MCP") && frame.includes("alpha") && frame.includes("Sign in"))
+    const frame = view.captureCharFrame()
+    expect(frame).toContain("▼ MCP")
+    expect(frame).toContain("Connected")
+    expect(frame).toContain("Error")
+    expect(frame).toContain("Sign in")
+    expect(frame).toContain("Disabled")
+    expect(frame).toContain("Connecting")
+    expect(keys).toEqual(["settings", "mcpView"])
+
+    const header = view.renderer.root.findDescendantById("mcp-panel.header")!
+    await view.mockMouse.click(header.x + 1, header.y)
+    await view.waitForFrame((next) => next.includes("▶ MCP ⚙ (1 active, 2 errors)"))
+    expect(view.captureCharFrame()).not.toContain("alpha")
+    expect(stored.get("mcpView")).toEqual({ open: false })
+    expect(stored.get("settings")).toBeDefined()
+
+    await view.mockMouse.click(header.x + 1, header.y)
+    await view.waitForFrame((next) => next.includes("▼ MCP") && next.includes("alpha"))
+    const row = view.renderer.root.findDescendantById("mcp-panel.alpha")!
+    await view.mockMouse.click(row.x + 1, row.y)
+    await view.flush()
+    expect(dialogShows).toBe(0)
+  }, { width: 60, height: 20 })
+})
+
+test("clicking a failed or disabled MCP status link reconnects once while row clicks still dismiss its star", async () => {
+  const [rev, setRev] = createSignal(0)
+  const messages: any[] = [
+    { type: "user", text: "go" },
+    { type: "assistant", content: [{ type: "tool", name: "beta_ping", state: { status: "completed" } }] },
+  ]
+  const servers = [
+    { name: "alpha", status: { status: "connected" } },
+    { name: "beta", status: { status: "failed", error: "boom" } },
+    { name: "gamma", status: { status: "needs_auth", error: "login" } },
+    { name: "delta", status: { status: "disabled" } },
+    { name: "epsilon", status: { status: "pending" } },
+  ]
+  const calls: any[] = []
+  let release!: () => void
+  const inFlight = new Promise<void>((resolve) => { release = resolve })
+  const context = makeContext({
+    mcpServers: () => { rev(); return [...servers] },
+    messages: () => { rev(); return messages },
+    mcpConnect: (input) => { calls.push(input); return inFlight },
+  })
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} beta`) && frame.includes("Error"))
+    const status = (name: string) => view.renderer.root.findDescendantById(`mcp-panel.${name}.status`)!
+    const clickStatus = async (name: string, button = 0) => {
+      await view.mockMouse.click(status(name).x + 1, status(name).y, button)
+      await view.flush()
+    }
+    // Connected, needs-auth and pending servers do not expose a reconnect link.
+    for (const name of ["alpha", "gamma", "epsilon"]) await clickStatus(name)
+    expect(calls).toEqual([])
+    await clickStatus("beta", 2)
+    expect(calls).toEqual([])
+
+    await clickStatus("beta")
+    expect(calls).toEqual([{ server: "beta", location: { directory: process.cwd() } }])
+    // Clicking the status link does not dismiss the used star, and stays guarded while pending.
+    expect(view.captureCharFrame()).toContain(`${USED_GLYPH} beta`)
+    await clickStatus("beta")
+    expect(calls.length).toBe(1)
+
+    release()
+    await view.flush()
+    const row = view.renderer.root.findDescendantById("mcp-panel.beta")!
+    await view.mockMouse.click(row.x + 2, row.y, 0)
+    await view.waitForFrame((frame) => frame.includes("• beta") && !frame.includes(`${USED_GLYPH} beta`))
+    expect(calls.length).toBe(1)
+
+    // Disconnected (disabled) servers reconnect from the same status link.
+    await clickStatus("delta")
+    expect(calls.length).toBe(2)
+    expect(calls[1]).toEqual({ server: "delta", location: { directory: process.cwd() } })
+  }, { width: 60, height: 20 })
+})
+
+test("the MCP header gear opens the native MCP dialog without folding the panel", async () => {
+  const dispatches: string[] = []
+  const servers = [
+    { name: "alpha", status: { status: "connected" } },
+    { name: "beta", status: { status: "failed", error: "boom" } },
+    { name: "gamma", status: { status: "disabled" } },
+  ]
+  const context = makeContext({
+    mcpServers: () => servers,
+    keymap: { dispatch: (id: string) => { dispatches.push(id) } },
+  })
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes("▼ MCP ⚙") && frame.includes("alpha"))
+    const gear = () => view.renderer.root.findDescendantById("mcp-panel.manage")!
+    const clickGear = async (button = 0) => {
+      await view.mockMouse.click(gear().x, gear().y, button)
+      await view.flush()
+    }
+    await clickGear()
+    expect(dispatches).toEqual(["mcp.list"])
+    expect(view.captureCharFrame()).toContain("alpha")
+    // Other buttons and the header toggle must not fire the icon action.
+    await clickGear(2)
+    expect(dispatches).toEqual(["mcp.list"])
+    expect(view.captureCharFrame()).toContain("alpha")
+
+    const header = view.renderer.root.findDescendantById("mcp-panel.header")!
+    await view.mockMouse.click(header.x + 1, header.y, 0)
+    await view.waitForFrame((frame) => frame.includes("▶ MCP ⚙ (1 active, 1 error)"))
+    expect(view.captureCharFrame()).not.toContain("alpha")
+    expect(dispatches).toEqual(["mcp.list"])
+  }, { width: 60, height: 16 })
+})
+
+test("a failed MCP reconnect click reports a toast and can be retried again", async () => {
+  const servers = [{ name: "beta", status: { status: "failed", error: "boom" } }]
+  const calls: any[] = []
+  const toasts: any[] = []
+  let failures = 1
+  const context = makeContext({
+    mcpServers: () => servers,
+    toastShow: (options) => { toasts.push(options) },
+    mcpConnect: async (input) => {
+      calls.push(input)
+      if (failures > 0) {
+        failures--
+        throw new Error("connect refused")
+      }
+    },
+  })
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes("Error"))
+    const status = () => view.renderer.root.findDescendantById("mcp-panel.beta.status")!
+    await view.mockMouse.click(status().x + 1, status().y, 0)
+    await view.waitForFrame(() => toasts.length === 1)
+    expect(toasts[0]).toMatchObject({ variant: "error", title: "MCP" })
+    expect(toasts[0].message).toBe("Failed to reconnect MCP server beta: connect refused")
+    expect(calls.length).toBe(1)
+
+    await view.mockMouse.click(status().x + 1, status().y, 0)
+    await view.waitForFrame(() => calls.length === 2)
+    expect(toasts.length).toBe(1)
+  }, { width: 60, height: 12 })
+})
+
+test("MCP used servers show a blue star, active calls take priority, and semantic name colors remain", async () => {
+  const [rev, setRev] = createSignal(0)
+  const messages: any[] = [
+    { type: "assistant", content: [{ type: "tool", name: "ide_index_ide_find_symbol", state: { status: "completed" } }] },
+  ]
+  const servers = [{ name: "ide_index", status: { status: "connected" } }]
+  const context = makeContext({ mcpServers: () => { rev(); return [...servers] }, messages: () => { rev(); return messages } })
+  const green = RGBA.fromHex("#22c55e")
+  const error = RGBA.fromHex("#ff5555")
+  const warning = RGBA.fromHex("#ffaa00")
+  const usedBlue = RGBA.fromHex(USED_COLOR)
+  context.theme.text.feedback.success.base = green
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} ide_index`) && frame.includes("Connected"))
+    const spansOf = () => {
+      const node = view.renderer.root.findDescendantById("mcp-panel.ide_index")!
+      return view.captureSpans().lines[node.y].spans
+    }
+    const dotSpan = () => spansOf().find((span) => isDotText(span.text))!
+    const nameSpan = () => spansOf().find((span) => span.text.includes("ide_index"))!
+    expect(dotSpan().text).toBe(USED_GLYPH)
+    expect(dotSpan().fg.equals(usedBlue)).toBe(true)
+    expect(nameSpan().fg.equals(white)).toBe(true)
+
+    // A running flattened tool name takes priority over the used star.
+    messages.push({ type: "assistant", content: [{ type: "tool", name: "ide_index_ide_file_structure", state: { status: "running" } }] })
+    setRev(1)
+    await view.waitForFrame((frame) => SPINNER_FRAMES.some((char) => frame.includes(`${char} ide_index`)))
+    expect(SPINNER_FRAMES.some((char) => dotSpan().text.includes(char))).toBe(true)
+    expect(dotSpan().fg.equals(green)).toBe(true)
+    expect(nameSpan().fg.equals(white)).toBe(true)
+
+    messages[1] = { type: "assistant", content: [{ type: "tool", name: "ide_index_ide_file_structure", state: { status: "completed" } }] }
+    setRev(2)
+    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} ide_index`))
+    expect(dotSpan().text).toBe(USED_GLYPH)
+    expect(dotSpan().fg.equals(usedBlue)).toBe(true)
+
+    servers[0] = { name: "ide_index", status: { status: "failed", error: "down" } }
+    setRev(3)
+    await view.waitForFrame((frame) => frame.includes("Error"))
+    expect(dotSpan().text).toBe(USED_GLYPH)
+    expect(dotSpan().fg.equals(usedBlue)).toBe(true)
+    expect(nameSpan().fg.equals(error)).toBe(true)
+
+    servers[0] = { name: "ide_index", status: { status: "needs_auth", error: "login" } }
+    setRev(4)
+    await view.waitForFrame((frame) => frame.includes("Sign in"))
+    expect(dotSpan().text).toBe(USED_GLYPH)
+    expect(dotSpan().fg.equals(usedBlue)).toBe(true)
+    expect(nameSpan().fg.equals(warning)).toBe(true)
+  }, { width: 60, height: 16 })
+})
+
+test("used MCP blue stars remain after the turn ends idle", async () => {
+  const [rev, setRev] = createSignal(0)
+  const messages: any[] = [
+    {
+      type: "assistant",
+      content: [
+        { type: "tool", name: "pycharm_get_python_environment", state: { status: "completed" } },
+        { type: "tool", name: "websearch_web_search_exa", state: { status: "running" } },
+      ],
+    },
+  ]
+  const servers = [
+    { name: "pycharm", status: { status: "connected" } },
+    { name: "websearch", status: { status: "connected" } },
+  ]
+  const context = makeContext({
+    mcpServers: () => { rev(); return [...servers] },
+    messages: () => { rev(); return messages },
+  })
+  const usedBlue = RGBA.fromHex(USED_COLOR)
+  context.theme.text.feedback.success.base = RGBA.fromHex("#22c55e")
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} pycharm`) && SPINNER_FRAMES.some((char) => frame.includes(`${char} websearch`)))
+    const dotOf = (name: string) => {
+      const node = view.renderer.root.findDescendantById(`mcp-panel.${name}`)!
+      return view.captureSpans().lines[node.y].spans.find((span) => isDotText(span.text))!
+    }
+    expect(dotOf("pycharm").text).toBe(USED_GLYPH)
+    expect(dotOf("pycharm").fg.equals(usedBlue)).toBe(true)
+
+    messages[0] = {
+      type: "assistant",
+      content: [
+        { type: "tool", name: "pycharm_get_python_environment", state: { status: "completed" } },
+        { type: "tool", name: "websearch_web_search_exa", state: { status: "completed" } },
+      ],
+    }
+    messages.push({ type: "idle" })
+    setRev(1)
+    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} pycharm`) && frame.includes(`${USED_GLYPH} websearch`))
+    expect(view.captureCharFrame()).not.toMatch(new RegExp(`[${SPINNER_FRAMES.join("")}]`))
+    expect(dotOf("pycharm").fg.equals(usedBlue)).toBe(true)
+    expect(dotOf("websearch").fg.equals(usedBlue)).toBe(true)
+  }, { width: 60, height: 16 })
+})
+
+test("MCP with two or fewer servers ignores persisted collapsed state", async () => {
+  const [rev, setRev] = createSignal(0)
+  const servers = [
+    { name: "alpha", status: { status: "connected" } },
+    { name: "beta", status: { status: "failed", error: "boom" } },
+  ]
+  const context = makeContext({
+    mcpServers: () => { rev(); return [...servers] },
+    storage: {
+      store: (key: string, options: { initial: object }) => {
+        const [state, setState] = createStore(key === "mcpView" ? { open: false } : structuredClone(options.initial))
+        return [state, async (update: (draft: any) => void) => { setState(produce(update)) }]
+      },
+    },
+  })
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes("alpha") && frame.includes("beta"))
+    let frame = view.captureCharFrame()
+    expect(frame).toContain("MCP")
+    expect(frame).not.toContain("▶")
+    expect(frame).not.toContain("active")
+    expect(frame).not.toContain("error")
+    expect(frame).toContain("alpha")
+    expect(frame).toContain("beta")
+
+    servers.push({ name: "gamma", status: { status: "connected" } })
+    setRev(1)
+    await view.waitForFrame((next) => next.includes("▶ MCP ⚙ (2 active, 1 error)"))
+    frame = view.captureCharFrame()
+    expect(frame).not.toContain("alpha")
+  }, { width: 60, height: 16 })
+})
+
+test("MCP unused servers keep idle bulbs and failed/needs_auth semantic colors", async () => {
+  const servers = [
+    { name: "alpha", status: { status: "connected" } },
+    { name: "beta", status: { status: "failed", error: "boom" } },
+    { name: "gamma", status: { status: "needs_auth", error: "auth" } },
+    { name: "delta", status: { status: "disabled" } },
+  ]
+  const context = makeContext({ mcpServers: () => servers })
+  const error = RGBA.fromHex("#ff5555")
+  const warning = RGBA.fromHex("#ffaa00")
+  const muted = RGBA.fromHex("#8b949e")
+  context.theme.text.feedback.error.base = error
+  context.theme.text.feedback.warning.base = warning
+  context.theme.text.muted = muted
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes("alpha") && frame.includes("delta"))
+    const rowSpans = (name: string) => {
+      const node = view.renderer.root.findDescendantById(`mcp-panel.${name}`)!
+      return view.captureSpans().lines[node.y].spans
+    }
+    const dotOf = (name: string) => rowSpans(name).find((span) => isDotText(span.text))!
+    const nameOf = (name: string) => rowSpans(name).find((span) => span.text.includes(name))!
+    expect(dotOf("alpha").text.trim()).toBe("•")
+    expect(dotOf("alpha").fg.equals(white)).toBe(true)
+    expect(nameOf("alpha").fg.equals(white)).toBe(true)
+    expect(dotOf("beta").text.trim()).toBe("•")
+    expect(dotOf("beta").fg.equals(error)).toBe(true)
+    expect(nameOf("beta").fg.equals(error)).toBe(true)
+    expect(dotOf("gamma").text.trim()).toBe("•")
+    expect(dotOf("gamma").fg.equals(warning)).toBe(true)
+    expect(nameOf("gamma").fg.equals(warning)).toBe(true)
+    expect(dotOf("delta").text.trim()).toBe("•")
+    expect(dotOf("delta").fg.equals(muted)).toBe(true)
+    expect(nameOf("delta").fg.equals(white)).toBe(true)
+  }, { width: 60, height: 16 })
+})
+
+test("MCP block renders above the Skills panel", async () => {
+  const context = makeContext({
+    skills: () => [{ id: "alpha", name: "Alpha", description: "Visible" }],
+    mcpServers: () => [{ name: "srv", status: { status: "connected" } }],
+  })
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes("MCP") && frame.includes("srv") && frame.includes("Skills"))
+    const lines = view.captureCharFrame().split("\n")
+    const mcpHeader = lines.findIndex((line) => line.trim().startsWith("MCP"))
+    const serverRow = lines.findIndex((line) => line.includes("srv"))
+    const skillsHeader = lines.findIndex((line) => line.includes("Skills"))
+    expect(mcpHeader).toBeGreaterThanOrEqual(0)
+    expect(serverRow).toBeGreaterThan(mcpHeader)
+    expect(skillsHeader).toBeGreaterThan(serverRow)
+    expect(lines[serverRow + 1].trim()).toBe("")
+    expect(skillsHeader).toBeGreaterThan(serverRow + 1)
+  }, { width: 60, height: 16 })
+})
+
+test("activity spinner animates while active and clears its 100ms timer when idle or unmounted", async () => {
+  const intervals: { id: any; cleared: boolean }[] = []
+  const originalSetInterval = globalThis.setInterval
+  const originalClearInterval = globalThis.clearInterval
+  globalThis.setInterval = ((handler: any, timeout?: number, ...args: any[]) => {
+    const id = originalSetInterval(handler, timeout, ...args)
+    if (timeout === SPINNER_INTERVAL_MS) intervals.push({ id, cleared: false })
+    return id
+  }) as typeof setInterval
+  globalThis.clearInterval = ((id: any) => {
+    for (const item of intervals) if (item.id === id) item.cleared = true
+    return originalClearInterval(id)
+  }) as typeof clearInterval
+  try {
+    const [active, setActive] = createSignal(true)
+    const view = await testRender(() => (
+      <ActivityIndicator active={active} color={() => RGBA.fromHex("#22c55e")} />
+    ), { width: 10, height: 1 })
+    try {
+      await view.waitForFrame((frame) => SPINNER_FRAMES.some((char) => frame.includes(char)))
+      expect(intervals.length).toBe(1)
+      expect(intervals[0].cleared).toBe(false)
+      const firstFrame = SPINNER_FRAMES.find((char) => view.captureCharFrame().includes(char))!
+      let advanced = false
+      for (let attempt = 0; attempt < 50; attempt++) {
+        await Bun.sleep(20)
+        await view.flush()
+        if (SPINNER_FRAMES.some((char) => char !== firstFrame && view.captureCharFrame().includes(char))) {
+          advanced = true
+          break
+        }
+      }
+      expect(advanced).toBe(true)
+
+      setActive(false)
+      await view.waitForFrame((frame) => frame.includes("•"))
+      expect(intervals[0].cleared).toBe(true)
+      expect(intervals.length).toBe(1)
+
+      setActive(true)
+      await view.waitForFrame((frame) => SPINNER_FRAMES.some((char) => frame.includes(char)))
+      expect(intervals.length).toBe(2)
+      expect(intervals[1].cleared).toBe(false)
+    } finally {
+      view.renderer.destroy()
+    }
+    expect(intervals[1].cleared).toBe(true)
+  } finally {
+    globalThis.setInterval = originalSetInterval
+    globalThis.clearInterval = originalClearInterval
+  }
+})
+
+test("activity indicator prioritizes active animation, then used star, then idle color", async () => {
+  const [active, setActive] = createSignal(false)
+  const [used, setUsed] = createSignal(false)
+  const usedBlue = RGBA.fromHex(USED_COLOR)
+  const green = RGBA.fromHex("#22c55e")
+  const color = () => active() ? green : white
+  const view = await testRender(() => (
+    <ActivityIndicator active={active} used={used} color={color} />
+  ), { width: 10, height: 1 })
+  try {
+    await view.waitForFrame((frame) => frame.includes("•"))
+    expect(view.captureSpans().lines[0].spans[0].fg.equals(white)).toBe(true)
+
+    setUsed(true)
+    await view.waitForFrame((frame) => frame.includes(USED_GLYPH))
+    expect(view.captureSpans().lines[0].spans[0].fg.equals(usedBlue)).toBe(true)
+
+    setActive(true)
+    await view.waitForFrame((frame) => SPINNER_FRAMES.some((char) => frame.includes(char)))
+    expect(view.captureSpans().lines[0].spans[0].fg.equals(green)).toBe(true)
+
+    setActive(false)
+    await view.waitForFrame((frame) => frame.includes(USED_GLYPH))
+    expect(view.captureSpans().lines[0].spans[0].fg.equals(usedBlue)).toBe(true)
+  } finally {
+    view.renderer.destroy()
+  }
+})
+
+test("clicking a used skill dismisses its blue star while keeping loaded state and preview action", async () => {
+  let dialogShows = 0
+  const context = makeContext({
+    skills: () => [{ id: "alpha", name: "Alpha", description: "Alpha" }],
+    messages: () => [
+      {
+        type: "assistant",
+        content: [{ type: "tool", name: "skill", state: {
+          status: "completed", input: { id: "alpha" },
+          content: [{ type: "text", text: '<skill_content name="alpha">' }],
+        } }],
+      },
+      { type: "idle" },
+    ],
+    prefs: { preview: "left-click", mention: "off" },
+    dialogShow: () => { dialogShows++ },
+  })
+  const usedBlue = RGBA.fromHex(USED_COLOR)
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} Alpha`) && frame.includes("Skills (1 loaded · 1 visible)"))
+    const rowOf = () => {
+      const node = view.renderer.root.findDescendantById("skills-panel.alpha")!
+      return { node, spans: view.captureSpans().lines[node.y].spans }
+    }
+    const dotOf = (spans: any[]) => dotSpanOf(spans)
+    let row = rowOf()
+    expect(dotCharOf(row.spans)).toBe(USED_GLYPH)
+    expect(dotOf(row.spans).fg.equals(usedBlue)).toBe(true)
+
+    await view.mockMouse.click(row.node.x + 2, row.node.y, 0)
+    await view.waitForFrame((frame) => frame.includes("• Alpha"))
+    await view.flush()
+    row = rowOf()
+    expect(dotCharOf(row.spans)).toBe("•")
+    expect(dotOf(row.spans).fg.equals(white)).toBe(true)
+    expect(row.spans.find((span) => span.text.includes("Alpha"))!.fg.equals(white)).toBe(true)
+    expect(view.captureCharFrame()).toContain("Skills (1 loaded · 1 visible)")
+    expect(dialogShows).toBe(1)
+  })
+})
+
+test("clicking a used skill still triggers mention and dismisses its blue star", async () => {
+  const context = makeContext({
+    skills: () => [{ id: "alpha", name: "Alpha", description: "Alpha" }],
+    messages: () => [
+      {
+        type: "assistant",
+        content: [{ type: "tool", name: "skill", state: {
+          status: "completed", input: { id: "alpha" },
+          content: [{ type: "text", text: '<skill_content name="alpha">' }],
+        } }],
+      },
+      { type: "idle" },
+    ],
+    prefs: { preview: "off", mention: "right-click" },
+  })
+  await withSider(context, async (view, host) => {
+    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} Alpha`))
+    const row = view.renderer.root.findDescendantById("skills-panel.alpha")!
+    await view.mockMouse.click(row.x + 2, row.y, 2)
+    await view.waitFor(() => host.draft.skills.length === 1)
+    await view.flush()
+    expect(host.draft.skills[0].id).toBe("alpha")
+    expect(host.prompt.plainText).toContain("@alpha")
+    const rowNow = view.renderer.root.findDescendantById("skills-panel.alpha")!
+    const spans = view.captureSpans().lines[rowNow.y].spans
+    expect(dotCharOf(spans)).toBe("•")
+    expect(dotSpanOf(spans).fg.equals(white)).toBe(true)
+    expect(view.captureCharFrame()).toContain("Skills (1 loaded · 1 visible)")
+  })
+})
+
+test("dismissed skill animates on a pending reinvocation and shows its blue star again after completion", async () => {
+  const [messages, setMessages] = createSignal<any[]>([
+    { type: "user", text: "go" },
+    {
+      type: "assistant",
+      content: [{ type: "tool", name: "skill", state: {
+        status: "completed", input: { id: "alpha" },
+        content: [{ type: "text", text: '<skill_content name="alpha">' }],
+      } }],
+    },
+    { type: "idle" },
+  ])
+  const context = makeContext({
+    skills: () => [{ id: "alpha", name: "Alpha", description: "Alpha" }],
+    messages,
+    prefs: { preview: "off", mention: "off" },
+  })
+  const green = RGBA.fromHex("#22c55e")
+  context.theme.text.feedback.success.base = green
+  const usedBlue = RGBA.fromHex(USED_COLOR)
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} Alpha`))
+    const dotOf = () => {
+      const node = view.renderer.root.findDescendantById("skills-panel.alpha")!
+      return view.captureSpans().lines[node.y].spans
+    }
+    const clickRow = async () => {
+      const node = view.renderer.root.findDescendantById("skills-panel.alpha")!
+      await view.mockMouse.click(node.x + 2, node.y, 0)
+      await view.flush()
+    }
+    await clickRow()
+    expect(dotCharOf(dotOf())).toBe("•")
+    expect(dotSpanOf(dotOf()).fg.equals(white)).toBe(true)
+
+    const pendingMessage = {
+      type: "assistant",
+      content: [{ type: "tool", name: "skill", state: { status: "pending", input: { id: "alpha" } } }],
+    }
+    setMessages([...messages(), pendingMessage])
+    await view.waitForFrame((frame) => SPINNER_FRAMES.some((char) => frame.includes(`${char} Alpha`)))
+    expect(SPINNER_FRAMES.some((char) => dotCharOf(dotOf()) === char)).toBe(true)
+    expect(dotSpanOf(dotOf()).fg.equals(green)).toBe(true)
+
+    setMessages([...messages().slice(0, -1), {
+      type: "assistant",
+      content: [{ type: "tool", name: "skill", state: {
+        status: "completed", input: { id: "alpha" },
+        content: [{ type: "text", text: '<skill_content name="alpha">' }],
+      } }],
+    }, { type: "idle" }])
+    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} Alpha`))
+    expect(dotCharOf(dotOf())).toBe(USED_GLYPH)
+    expect(dotSpanOf(dotOf()).fg.equals(usedBlue)).toBe(true)
+    expect(view.captureCharFrame()).toContain("Skills (1 loaded · 1 visible)")
+  })
+})
+
+test("clicking used MCP rows dismisses stars, keeps semantic colors, and never folds header or opens dialog", async () => {
+  let dialogShows = 0
+  const messages = [
+    {
+      type: "assistant",
+      content: [
+        { type: "tool", name: "ide_index_ide_find_symbol", state: { status: "completed" } },
+        { type: "tool", name: "pycharm_get_python_environment", state: { status: "completed" } },
+        { type: "tool", name: "websearch_web_search_exa", state: { status: "completed" } },
+      ],
+    },
+    { type: "idle" },
+  ]
+  const servers = [
+    { name: "ide_index", status: { status: "connected" } },
+    { name: "pycharm", status: { status: "failed", error: "down" } },
+    { name: "websearch", status: { status: "needs_auth", error: "login" } },
+    { name: "tts", status: { status: "connected" } },
+  ]
+  const context = makeContext({
+    mcpServers: () => servers,
+    messages: () => messages,
+    dialogShow: () => { dialogShows++ },
+  })
+  const error = RGBA.fromHex("#ff5555")
+  const warning = RGBA.fromHex("#ffaa00")
+  const usedBlue = RGBA.fromHex(USED_COLOR)
+  context.theme.text.feedback.error.base = error
+  context.theme.text.feedback.warning.base = warning
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) =>
+      frame.includes(`${USED_GLYPH} ide_index`) && frame.includes(`${USED_GLYPH} pycharm`) && frame.includes(`${USED_GLYPH} websearch`))
+    const rowOf = (name: string) => {
+      const node = view.renderer.root.findDescendantById(`mcp-panel.${name}`)!
+      return { node, spans: view.captureSpans().lines[node.y].spans }
+    }
+    const dotOf = (name: string) => rowOf(name).spans.find((span) => isDotText(span.text))!
+    const dotChar = (name: string) => dotCharOf(rowOf(name).spans)
+    const nameOf = (name: string) => rowOf(name).spans.find((span) => span.text.includes(name))!
+    const clickRow = async (name: string) => {
+      const { node } = rowOf(name)
+      await view.mockMouse.click(node.x + 2, node.y, 0)
+      await view.flush()
+    }
+
+    // Unused row click is a no-op.
+    expect(dotChar("tts")).toBe("•")
+    expect(dotOf("tts").fg.equals(white)).toBe(true)
+    await clickRow("tts")
+    expect(dotChar("tts")).toBe("•")
+    expect(dotOf("tts").fg.equals(white)).toBe(true)
+
+    // Connected used row returns to a white bulb with its label unchanged.
+    expect(dotChar("ide_index")).toBe(USED_GLYPH)
+    expect(dotOf("ide_index").fg.equals(usedBlue)).toBe(true)
+    await clickRow("ide_index")
+    await view.waitForFrame((frame) => frame.includes("• ide_index"))
+    expect(dotChar("ide_index")).toBe("•")
+    expect(dotOf("ide_index").fg.equals(white)).toBe(true)
+    expect(view.captureCharFrame()).toContain("Connected")
+
+    // Failed used row returns to its semantic error color and text.
+    await clickRow("pycharm")
+    await view.waitForFrame((frame) => frame.includes("• pycharm"))
+    expect(dotChar("pycharm")).toBe("•")
+    expect(dotOf("pycharm").fg.equals(error)).toBe(true)
+    expect(nameOf("pycharm").fg.equals(error)).toBe(true)
+    expect(view.captureCharFrame()).toContain("Error")
+
+    // Needs-auth used row returns to its semantic warning color and text.
+    await clickRow("websearch")
+    await view.waitForFrame((frame) => frame.includes("• websearch"))
+    expect(dotChar("websearch")).toBe("•")
+    expect(dotOf("websearch").fg.equals(warning)).toBe(true)
+    expect(nameOf("websearch").fg.equals(warning)).toBe(true)
+    expect(view.captureCharFrame()).toContain("Sign in")
+
+    expect(view.captureCharFrame()).toContain("▼ MCP")
+    expect(view.captureCharFrame()).not.toContain("▶ MCP")
+    expect(dialogShows).toBe(0)
+  })
+})
+
+test("MCP blue star returns after a new running call and after a new settled call", async () => {
+  const [messages, setMessages] = createSignal<any[]>([
+    { type: "assistant", content: [{ type: "tool", name: "pycharm_get_python_environment", state: { status: "completed" } }] },
+    { type: "idle" },
+  ])
+  const context = makeContext({
+    mcpServers: () => [{ name: "pycharm", status: { status: "connected" } }],
+    messages,
+  })
+  const green = RGBA.fromHex("#22c55e")
+  const usedBlue = RGBA.fromHex(USED_COLOR)
+  context.theme.text.feedback.success.base = green
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} pycharm`))
+    const rowOf = () => {
+      const node = view.renderer.root.findDescendantById("mcp-panel.pycharm")!
+      return { node, spans: view.captureSpans().lines[node.y].spans }
+    }
+    const dotSpansOf = () => rowOf().spans
+    const clickRow = async () => {
+      const { node } = rowOf()
+      await view.mockMouse.click(node.x + 2, node.y, 0)
+      await view.flush()
+    }
+
+    await clickRow()
+    expect(dotCharOf(dotSpansOf())).toBe("•")
+    expect(dotSpanOf(dotSpansOf()).fg.equals(white)).toBe(true)
+
+    const running = { type: "assistant", content: [{ type: "tool", name: "pycharm_get_python_environment", state: { status: "running" } }] }
+    setMessages([...messages(), running])
+    await view.waitForFrame((frame) => SPINNER_FRAMES.some((char) => frame.includes(`${char} pycharm`)))
+    expect(SPINNER_FRAMES.some((char) => dotCharOf(dotSpansOf()) === char)).toBe(true)
+    expect(dotSpanOf(dotSpansOf()).fg.equals(green)).toBe(true)
+
+    setMessages([...messages().slice(0, -1), {
+      type: "assistant",
+      content: [{ type: "tool", name: "pycharm_get_python_environment", state: { status: "completed" } }],
+    }])
+    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} pycharm`))
+    expect(dotCharOf(dotSpansOf())).toBe(USED_GLYPH)
+    expect(dotSpanOf(dotSpansOf()).fg.equals(usedBlue)).toBe(true)
+
+    // A new settled call without an observed running phase also clears dismissal.
+    await clickRow()
+    expect(dotCharOf(dotSpansOf())).toBe("•")
+    setMessages([...messages(), {
+      type: "assistant",
+      content: [{ type: "tool", name: "pycharm_list_run_configurations", state: { status: "completed" } }],
+    }])
+    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} pycharm`))
+    expect(dotCharOf(dotSpansOf())).toBe(USED_GLYPH)
+    expect(dotSpanOf(dotSpansOf()).fg.equals(usedBlue)).toBe(true)
+  })
+})
+
+test("dismissed skill and MCP markers stay isolated per session", async () => {
+  let render!: (input: { sessionID: string }) => any
+  const [sessionID, setSessionID] = createSignal("session-a")
+  const histories = () => [
+    { type: "user", text: "go" },
+    {
+      type: "assistant",
+      content: [
+        { type: "tool", name: "skill", state: {
+          status: "completed", input: { id: "alpha" },
+          content: [{ type: "text", text: '<skill_content name="alpha">' }],
+        } },
+        { type: "tool", name: "pycharm_get_python_environment", state: { status: "completed" } },
+      ],
+    },
+    { type: "idle" },
+  ]
+  const cleanup = plugin.setup!(makeContext({
+    skills: () => [{ id: "alpha", name: "Alpha", description: "Alpha" }],
+    messages: histories,
+    mcpServers: () => [{ name: "pycharm", status: { status: "connected" } }],
+    prefs: { preview: "off", mention: "off" },
+    slot: (claim) => { render = claim.render; return () => {} },
+  })) as () => void
+  const view = await testRender(() => (
+    <box width="100%" height={12}>{createComponent(render, { get sessionID() { return sessionID() } })}</box>
+  ), { width: 60, height: 16 })
+  try {
+    const dotText = (id: string) => {
+      const node = view.renderer.root.findDescendantById(id)!
+      return dotCharOf(view.captureSpans().lines[node.y].spans)
+    }
+    const clickRow = async (id: string) => {
+      const node = view.renderer.root.findDescendantById(id)!
+      await view.mockMouse.click(node.x + 2, node.y, 0)
+      await view.flush()
+    }
+    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} Alpha`) && frame.includes(`${USED_GLYPH} pycharm`))
+    await clickRow("skills-panel.alpha")
+    await clickRow("mcp-panel.pycharm")
+    expect(dotText("skills-panel.alpha")).toBe("•")
+    expect(dotText("mcp-panel.pycharm")).toBe("•")
+
+    setSessionID("session-b")
+    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} Alpha`) && frame.includes(`${USED_GLYPH} pycharm`))
+    expect(dotText("skills-panel.alpha")).toBe(USED_GLYPH)
+    expect(dotText("mcp-panel.pycharm")).toBe(USED_GLYPH)
+
+    setSessionID("session-a")
+    await view.waitForFrame((frame) => frame.includes("• Alpha") && frame.includes("• pycharm"))
+    expect(dotText("skills-panel.alpha")).toBe("•")
+    expect(dotText("mcp-panel.pycharm")).toBe("•")
+  } finally {
+    cleanup()
+    view.renderer.destroy()
+  }
+})
+
+test("compaction clears dismissed markers so reloaded skill and MCP stars return", async () => {
+  const [messages, setMessages] = createSignal<any[]>([
+    { type: "user", text: "go" },
+    {
+      type: "assistant",
+      content: [
+        { type: "tool", name: "skill", state: {
+          status: "completed", input: { id: "alpha" },
+          content: [{ type: "text", text: '<skill_content name="alpha">' }],
+        } },
+        { type: "tool", name: "pycharm_get_python_environment", state: { status: "completed" } },
+      ],
+    },
+    { type: "idle" },
+  ])
+  const context = makeContext({
+    skills: () => [{ id: "alpha", name: "Alpha", description: "Alpha" }],
+    messages,
+    mcpServers: () => [{ name: "pycharm", status: { status: "connected" } }],
+    prefs: { preview: "off", mention: "off" },
+  })
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} Alpha`) && frame.includes(`${USED_GLYPH} pycharm`))
+    const clickRow = async (id: string) => {
+      const node = view.renderer.root.findDescendantById(id)!
+      await view.mockMouse.click(node.x + 2, node.y, 0)
+      await view.flush()
+    }
+    await clickRow("skills-panel.alpha")
+    await clickRow("mcp-panel.pycharm")
+    const dotText = (id: string) => {
+      const node = view.renderer.root.findDescendantById(id)!
+      return dotCharOf(view.captureSpans().lines[node.y].spans)
+    }
+    expect(dotText("skills-panel.alpha")).toBe("•")
+    expect(dotText("mcp-panel.pycharm")).toBe("•")
+
+    setMessages([...messages(), { id: "compact-done", type: "compaction", status: "completed" }, { type: "user", text: "again" }, {
+      type: "assistant",
+      content: [
+        { type: "tool", name: "skill", state: {
+          status: "completed", input: { id: "alpha" },
+          content: [{ type: "text", text: '<skill_content name="alpha">' }],
+        } },
+        { type: "tool", name: "pycharm_get_python_environment", state: { status: "completed" } },
+      ],
+    }, { type: "idle" }])
+    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} Alpha`) && frame.includes(`${USED_GLYPH} pycharm`))
+    expect(dotText("skills-panel.alpha")).toBe(USED_GLYPH)
+    expect(dotText("mcp-panel.pycharm")).toBe(USED_GLYPH)
+  })
 })

@@ -1,27 +1,27 @@
 // @bun
 // src/tui.tsx
-import { createComponent as _$createComponent3 } from "@opentui/solid";
-import { effect as _$effect3 } from "@opentui/solid";
-import { insertNode as _$insertNode3 } from "@opentui/solid";
-import { insert as _$insert3 } from "@opentui/solid";
+import { createComponent as _$createComponent4 } from "@opentui/solid";
+import { effect as _$effect5 } from "@opentui/solid";
+import { insertNode as _$insertNode4 } from "@opentui/solid";
+import { insert as _$insert5 } from "@opentui/solid";
 import { use as _$use2 } from "@opentui/solid";
-import { setProp as _$setProp3 } from "@opentui/solid";
-import { createElement as _$createElement3 } from "@opentui/solid";
+import { setProp as _$setProp5 } from "@opentui/solid";
+import { createElement as _$createElement5 } from "@opentui/solid";
 import { readFileSync } from "fs";
 import { CliRenderEvents as CliRenderEvents2, CodeRenderable, InputRenderable, SyntaxStyle, TextAttributes, isRenderable } from "@opentui/core";
-import { Show as Show3, createEffect as createEffect2, createMemo as createMemo2, createSignal as createSignal3, onCleanup as onCleanup2 } from "solid-js";
+import { Show as Show4, createEffect as createEffect3, createMemo as createMemo3, createSignal as createSignal4, onCleanup as onCleanup3 } from "solid-js";
 import { useTerminalDimensions as useTerminalDimensions2, useRenderer } from "@opentui/solid";
 
 // src/components/skills-panel.tsx
 import { createComponent as _$createComponent } from "@opentui/solid";
-import { effect as _$effect } from "@opentui/solid";
+import { effect as _$effect2 } from "@opentui/solid";
 import { createTextNode as _$createTextNode } from "@opentui/solid";
 import { insertNode as _$insertNode } from "@opentui/solid";
-import { insert as _$insert } from "@opentui/solid";
-import { memo as _$memo } from "@opentui/solid";
-import { setProp as _$setProp } from "@opentui/solid";
-import { createElement as _$createElement } from "@opentui/solid";
-import { For, Show, createMemo, createSignal } from "solid-js";
+import { insert as _$insert2 } from "@opentui/solid";
+import { memo as _$memo2 } from "@opentui/solid";
+import { setProp as _$setProp2 } from "@opentui/solid";
+import { createElement as _$createElement2 } from "@opentui/solid";
+import { For, Show, createMemo, createSignal as createSignal2 } from "solid-js";
 
 // src/skill-data.ts
 import { posix, win32 } from "path";
@@ -245,7 +245,7 @@ function extractMessageInvokingSkills(message) {
     const s = entry;
     if (s.type !== "tool" || s.name !== "skill" || !s.state)
       continue;
-    if (s.state.status !== "running" && s.state.status !== "streaming")
+    if (s.state.status !== "running" && s.state.status !== "streaming" && s.state.status !== "pending")
       continue;
     let id;
     if (typeof s.state.input === "string")
@@ -320,12 +320,49 @@ async function backfillLoadedSkills(ctx, sessionID, signal) {
   return { loaded };
 }
 
+// src/components/activity-spinner.tsx
+import { effect as _$effect } from "@opentui/solid";
+import { insert as _$insert } from "@opentui/solid";
+import { memo as _$memo } from "@opentui/solid";
+import { setProp as _$setProp } from "@opentui/solid";
+import { createElement as _$createElement } from "@opentui/solid";
+import { createEffect, createSignal, onCleanup } from "solid-js";
+var SPINNER_FRAMES = ["\u280B", "\u2819", "\u2839", "\u2838", "\u283C", "\u2834", "\u2826", "\u2827", "\u2807", "\u280F"];
+var SPINNER_INTERVAL_MS = 100;
+var USED_GLYPH = "\u2726";
+var USED_COLOR = "#60a5fa";
+function ActivityIndicator(props) {
+  const [frame, setFrame] = createSignal(0);
+  const used = () => props.used?.() ?? false;
+  createEffect(() => {
+    if (!props.active()) {
+      setFrame(0);
+      return;
+    }
+    setFrame(0);
+    const timer = setInterval(() => {
+      setFrame((index) => (index + 1) % SPINNER_FRAMES.length);
+    }, SPINNER_INTERVAL_MS);
+    onCleanup(() => clearInterval(timer));
+  });
+  return (() => {
+    var _el$ = _$createElement("text");
+    _$setProp(_el$, "flexShrink", 0);
+    _$insert(_el$, (() => {
+      var _c$ = _$memo(() => !!props.active());
+      return () => _c$() ? SPINNER_FRAMES[frame()] : _$memo(() => !!used())() ? USED_GLYPH : props.idle ?? "\u2022";
+    })());
+    _$effect((_$p) => _$setProp(_el$, "fg", props.active() ? props.color() : used() ? USED_COLOR : props.color(), _$p));
+    return _el$;
+  })();
+}
+
 // src/components/skills-panel.tsx
 var DEFAULT_VISIBLE_SKILLS = 5;
 function SkillsPanel(props) {
   const activeColor = () => props.theme().text.feedback.success.base;
   const normalColor = () => props.themeMode() === "light" ? "#000000" : "#ffffff";
-  const [showAll, setShowAll] = createSignal(false);
+  const [showAll, setShowAll] = createSignal2(false);
   const displayedSkills = createMemo(() => {
     const loaded = props.loadedIDs();
     return sortSkillsByLoaded(props.skills(), loaded, props.invokingIDs());
@@ -333,7 +370,7 @@ function SkillsPanel(props) {
   const hiddenCount = createMemo(() => Math.max(0, displayedSkills().length - DEFAULT_VISIBLE_SKILLS));
   const visibleSkills = createMemo(() => showAll() || displayedSkills().length <= DEFAULT_VISIBLE_SKILLS ? displayedSkills() : displayedSkills().slice(0, DEFAULT_VISIBLE_SKILLS));
   const loadedCount = createMemo(() => displayedSkills().filter((skill) => props.loadedIDs().has(skill.id)).length);
-  const [stateWidth, setStateWidth] = createSignal(0);
+  const [stateWidth, setStateWidth] = createSignal2(0);
   const totalCount = () => props.scope() === "registered" ? props.registeredCount() : props.modelVisibleCount();
   const fullState = () => props.scope() === "loaded" ? `(${loadedCount()} loaded)` : `(${loadedCount()} loaded \xB7 ${totalCount()} ${props.scope() === "registered" ? "registered" : "visible"})`;
   const state = () => fullState().length <= stateWidth() ? fullState() : props.scope() === "loaded" ? `(${loadedCount()})` : `(${loadedCount()}/${totalCount()})`;
@@ -356,57 +393,57 @@ function SkillsPanel(props) {
   });
   const tokenWidth = createMemo(() => Math.max(totalTokens().length, ...[...estimates().values()].map((count) => tokenLabel(count).length)));
   return (() => {
-    var _el$ = _$createElement("box"), _el$2 = _$createElement("box"), _el$3 = _$createElement("text"), _el$4 = _$createElement("text"), _el$5 = _$createElement("b");
+    var _el$ = _$createElement2("box"), _el$2 = _$createElement2("box"), _el$3 = _$createElement2("text"), _el$4 = _$createElement2("text"), _el$5 = _$createElement2("b");
     _$insertNode(_el$, _el$2);
-    _$setProp(_el$, "flexDirection", "column");
-    _$setProp(_el$, "paddingRight", 1);
+    _$setProp2(_el$, "flexDirection", "column");
+    _$setProp2(_el$, "paddingRight", 1);
     _$insertNode(_el$2, _el$3);
     _$insertNode(_el$2, _el$4);
-    _$setProp(_el$2, "id", "skills-panel.header");
-    _$setProp(_el$2, "width", "100%");
-    _$setProp(_el$2, "flexDirection", "row");
-    _$setProp(_el$2, "gap", 1);
-    _$setProp(_el$2, "onMouseUp", (event) => {
+    _$setProp2(_el$2, "id", "skills-panel.header");
+    _$setProp2(_el$2, "width", "100%");
+    _$setProp2(_el$2, "flexDirection", "row");
+    _$setProp2(_el$2, "gap", 1);
+    _$setProp2(_el$2, "onMouseUp", (event) => {
       if (event.button !== 0 && event.button !== 2)
         return;
       event.preventDefault();
       event.stopPropagation();
       props.onToggle();
     });
-    _$setProp(_el$3, "flexShrink", 0);
-    _$insert(_el$3, () => props.collapsed() ? "\u25B6" : "\u25BC");
+    _$setProp2(_el$3, "flexShrink", 0);
+    _$insert2(_el$3, () => props.collapsed() ? "\u25B6" : "\u25BC");
     _$insertNode(_el$4, _el$5);
-    _$setProp(_el$4, "flexShrink", 0);
+    _$setProp2(_el$4, "flexShrink", 0);
     _$insertNode(_el$5, _$createTextNode(`Skills`));
-    _$insert(_el$2, _$createComponent(Show, {
+    _$insert2(_el$2, _$createComponent(Show, {
       get when() {
         return props.showState();
       },
       get fallback() {
         return (() => {
-          var _el$11 = _$createElement("box");
-          _$setProp(_el$11, "flexGrow", 1);
+          var _el$11 = _$createElement2("box");
+          _$setProp2(_el$11, "flexGrow", 1);
           return _el$11;
         })();
       },
       get children() {
-        var _el$7 = _$createElement("box"), _el$8 = _$createElement("text");
+        var _el$7 = _$createElement2("box"), _el$8 = _$createElement2("text");
         _$insertNode(_el$7, _el$8);
-        _$setProp(_el$7, "onSizeChange", function() {
+        _$setProp2(_el$7, "onSizeChange", function() {
           setStateWidth(this.width);
         });
-        _$setProp(_el$7, "flexGrow", 1);
-        _$setProp(_el$7, "minWidth", 0);
-        _$setProp(_el$7, "height", 1);
-        _$setProp(_el$7, "flexShrink", 1);
-        _$setProp(_el$8, "width", "100%");
-        _$setProp(_el$8, "height", 1);
-        _$setProp(_el$8, "wrapMode", "none");
-        _$setProp(_el$8, "truncate", true);
-        _$effect((_p$) => {
+        _$setProp2(_el$7, "flexGrow", 1);
+        _$setProp2(_el$7, "minWidth", 0);
+        _$setProp2(_el$7, "height", 1);
+        _$setProp2(_el$7, "flexShrink", 1);
+        _$setProp2(_el$8, "width", "100%");
+        _$setProp2(_el$8, "height", 1);
+        _$setProp2(_el$8, "wrapMode", "none");
+        _$setProp2(_el$8, "truncate", true);
+        _$effect2((_p$) => {
           var _v$ = state(), _v$2 = props.theme().text.muted;
-          _v$ !== _p$.e && (_p$.e = _$setProp(_el$8, "content", _v$, _p$.e));
-          _v$2 !== _p$.t && (_p$.t = _$setProp(_el$8, "fg", _v$2, _p$.t));
+          _v$ !== _p$.e && (_p$.e = _$setProp2(_el$8, "content", _v$, _p$.e));
+          _v$2 !== _p$.t && (_p$.t = _$setProp2(_el$8, "fg", _v$2, _p$.t));
           return _p$;
         }, {
           e: undefined,
@@ -415,21 +452,21 @@ function SkillsPanel(props) {
         return _el$7;
       }
     }), null);
-    _$insert(_el$2, _$createComponent(Show, {
+    _$insert2(_el$2, _$createComponent(Show, {
       get when() {
         return props.tokenMode() !== "off";
       },
       get children() {
-        var _el$9 = _$createElement("text");
-        _$setProp(_el$9, "id", "skills-panel.total-tokens");
-        _$setProp(_el$9, "height", 1);
-        _$setProp(_el$9, "flexShrink", 0);
-        _$setProp(_el$9, "textAlign", "right");
-        _$insert(_el$9, totalTokens);
-        _$effect((_p$) => {
+        var _el$9 = _$createElement2("text");
+        _$setProp2(_el$9, "id", "skills-panel.total-tokens");
+        _$setProp2(_el$9, "height", 1);
+        _$setProp2(_el$9, "flexShrink", 0);
+        _$setProp2(_el$9, "textAlign", "right");
+        _$insert2(_el$9, totalTokens);
+        _$effect2((_p$) => {
           var _v$3 = tokenWidth(), _v$4 = props.theme().text.muted;
-          _v$3 !== _p$.e && (_p$.e = _$setProp(_el$9, "width", _v$3, _p$.e));
-          _v$4 !== _p$.t && (_p$.t = _$setProp(_el$9, "fg", _v$4, _p$.t));
+          _v$3 !== _p$.e && (_p$.e = _$setProp2(_el$9, "width", _v$3, _p$.e));
+          _v$4 !== _p$.t && (_p$.t = _$setProp2(_el$9, "fg", _v$4, _p$.t));
           return _p$;
         }, {
           e: undefined,
@@ -438,7 +475,7 @@ function SkillsPanel(props) {
         return _el$9;
       }
     }), null);
-    _$insert(_el$, _$createComponent(Show, {
+    _$insert2(_el$, _$createComponent(Show, {
       get when() {
         return !props.collapsed();
       },
@@ -449,12 +486,12 @@ function SkillsPanel(props) {
           },
           get fallback() {
             return (() => {
-              var _el$12 = _$createElement("text");
-              _$setProp(_el$12, "width", "100%");
-              _$setProp(_el$12, "flexShrink", 0);
-              _$setProp(_el$12, "wrapMode", "char");
-              _$insert(_el$12, () => props.emptyMessage());
-              _$effect((_$p) => _$setProp(_el$12, "fg", props.theme().text.muted, _$p));
+              var _el$12 = _$createElement2("text");
+              _$setProp2(_el$12, "width", "100%");
+              _$setProp2(_el$12, "flexShrink", 0);
+              _$setProp2(_el$12, "wrapMode", "char");
+              _$insert2(_el$12, () => props.emptyMessage());
+              _$effect2((_$p) => _$setProp2(_el$12, "fg", props.theme().text.muted, _$p));
               return _el$12;
             })();
           },
@@ -466,6 +503,7 @@ function SkillsPanel(props) {
               children: (skill) => {
                 const loaded = () => props.loadedIDs().has(skill.id);
                 const invoking = () => props.invokingIDs().has(skill.id);
+                const used = () => loaded() && !props.dismissedIDs().has(skill.id);
                 const color = () => loaded() || invoking() ? normalColor() : skill.modelVisible === false ? props.theme().text.muted : normalColor();
                 const onRowMouseUp = (event) => {
                   if (event.button !== 0 && event.button !== 1 && event.button !== 2)
@@ -475,56 +513,56 @@ function SkillsPanel(props) {
                   props.onSkillClick(skill, event.button);
                 };
                 return (() => {
-                  var _el$13 = _$createElement("box"), _el$14 = _$createElement("text"), _el$16 = _$createElement("text");
+                  var _el$13 = _$createElement2("box"), _el$14 = _$createElement2("text");
                   _$insertNode(_el$13, _el$14);
-                  _$insertNode(_el$13, _el$16);
-                  _$setProp(_el$13, "width", "100%");
-                  _$setProp(_el$13, "flexDirection", "row");
-                  _$setProp(_el$13, "columnGap", 1);
-                  _$setProp(_el$13, "onMouseUp", onRowMouseUp);
-                  _$insertNode(_el$14, _$createTextNode(`\u2022`));
-                  _$setProp(_el$14, "flexShrink", 0);
-                  _$setProp(_el$16, "flexGrow", 1);
-                  _$setProp(_el$16, "minWidth", 0);
-                  _$setProp(_el$16, "height", 1);
-                  _$setProp(_el$16, "flexShrink", 1);
-                  _$setProp(_el$16, "wrapMode", "none");
-                  _$setProp(_el$16, "truncate", true);
-                  _$insert(_el$16, () => skill.name ?? skill.id);
-                  _$insert(_el$13, _$createComponent(Show, {
+                  _$setProp2(_el$13, "width", "100%");
+                  _$setProp2(_el$13, "flexDirection", "row");
+                  _$setProp2(_el$13, "columnGap", 1);
+                  _$setProp2(_el$13, "onMouseUp", onRowMouseUp);
+                  _$insert2(_el$13, _$createComponent(ActivityIndicator, {
+                    active: invoking,
+                    used,
+                    color: () => invoking() ? activeColor() : color()
+                  }), _el$14);
+                  _$setProp2(_el$14, "flexGrow", 1);
+                  _$setProp2(_el$14, "minWidth", 0);
+                  _$setProp2(_el$14, "height", 1);
+                  _$setProp2(_el$14, "flexShrink", 1);
+                  _$setProp2(_el$14, "wrapMode", "none");
+                  _$setProp2(_el$14, "truncate", true);
+                  _$insert2(_el$14, () => skill.name ?? skill.id);
+                  _$insert2(_el$13, _$createComponent(Show, {
                     get when() {
                       return props.tokenMode() !== "off";
                     },
                     get children() {
-                      var _el$17 = _$createElement("text");
-                      _$setProp(_el$17, "height", 1);
-                      _$setProp(_el$17, "flexShrink", 0);
-                      _$setProp(_el$17, "textAlign", "right");
-                      _$insert(_el$17, () => tokenLabel(estimates().get(skill.id)));
-                      _$effect((_p$) => {
+                      var _el$15 = _$createElement2("text");
+                      _$setProp2(_el$15, "height", 1);
+                      _$setProp2(_el$15, "flexShrink", 0);
+                      _$setProp2(_el$15, "textAlign", "right");
+                      _$insert2(_el$15, () => tokenLabel(estimates().get(skill.id)));
+                      _$effect2((_p$) => {
                         var _v$9 = `skills-panel.${skill.id}.tokens`, _v$0 = tokenWidth(), _v$1 = props.theme().text.muted;
-                        _v$9 !== _p$.e && (_p$.e = _$setProp(_el$17, "id", _v$9, _p$.e));
-                        _v$0 !== _p$.t && (_p$.t = _$setProp(_el$17, "width", _v$0, _p$.t));
-                        _v$1 !== _p$.a && (_p$.a = _$setProp(_el$17, "fg", _v$1, _p$.a));
+                        _v$9 !== _p$.e && (_p$.e = _$setProp2(_el$15, "id", _v$9, _p$.e));
+                        _v$0 !== _p$.t && (_p$.t = _$setProp2(_el$15, "width", _v$0, _p$.t));
+                        _v$1 !== _p$.a && (_p$.a = _$setProp2(_el$15, "fg", _v$1, _p$.a));
                         return _p$;
                       }, {
                         e: undefined,
                         t: undefined,
                         a: undefined
                       });
-                      return _el$17;
+                      return _el$15;
                     }
                   }), null);
-                  _$effect((_p$) => {
-                    var _v$10 = `skills-panel.${skill.id}`, _v$11 = invoking() ? activeColor() : color(), _v$12 = color();
-                    _v$10 !== _p$.e && (_p$.e = _$setProp(_el$13, "id", _v$10, _p$.e));
-                    _v$11 !== _p$.t && (_p$.t = _$setProp(_el$14, "fg", _v$11, _p$.t));
-                    _v$12 !== _p$.a && (_p$.a = _$setProp(_el$16, "fg", _v$12, _p$.a));
+                  _$effect2((_p$) => {
+                    var _v$10 = `skills-panel.${skill.id}`, _v$11 = color();
+                    _v$10 !== _p$.e && (_p$.e = _$setProp2(_el$13, "id", _v$10, _p$.e));
+                    _v$11 !== _p$.t && (_p$.t = _$setProp2(_el$14, "fg", _v$11, _p$.t));
                     return _p$;
                   }, {
                     e: undefined,
-                    t: undefined,
-                    a: undefined
+                    t: undefined
                   });
                   return _el$13;
                 })();
@@ -534,36 +572,36 @@ function SkillsPanel(props) {
                 return hiddenCount() > 0;
               },
               get children() {
-                var _el$0 = _$createElement("box"), _el$1 = _$createElement("text"), _el$10 = _$createElement("text");
+                var _el$0 = _$createElement2("box"), _el$1 = _$createElement2("text"), _el$10 = _$createElement2("text");
                 _$insertNode(_el$0, _el$1);
                 _$insertNode(_el$0, _el$10);
-                _$setProp(_el$0, "id", "skills-panel.more");
-                _$setProp(_el$0, "width", "100%");
-                _$setProp(_el$0, "flexDirection", "row");
-                _$setProp(_el$0, "columnGap", 1);
-                _$setProp(_el$0, "onMouseUp", (event) => {
+                _$setProp2(_el$0, "id", "skills-panel.more");
+                _$setProp2(_el$0, "width", "100%");
+                _$setProp2(_el$0, "flexDirection", "row");
+                _$setProp2(_el$0, "columnGap", 1);
+                _$setProp2(_el$0, "onMouseUp", (event) => {
                   if (event.button !== 0 && event.button !== 2)
                     return;
                   event.preventDefault();
                   event.stopPropagation();
                   setShowAll((value) => !value);
                 });
-                _$setProp(_el$1, "flexShrink", 0);
-                _$insert(_el$1, () => showAll() ? "\u25BE" : "\u25B8");
-                _$setProp(_el$10, "flexGrow", 1);
-                _$setProp(_el$10, "minWidth", 0);
-                _$setProp(_el$10, "height", 1);
-                _$setProp(_el$10, "flexShrink", 1);
-                _$setProp(_el$10, "wrapMode", "none");
-                _$setProp(_el$10, "truncate", true);
-                _$insert(_el$10, (() => {
-                  var _c$ = _$memo(() => !!showAll());
+                _$setProp2(_el$1, "flexShrink", 0);
+                _$insert2(_el$1, () => showAll() ? "\u25BE" : "\u25B8");
+                _$setProp2(_el$10, "flexGrow", 1);
+                _$setProp2(_el$10, "minWidth", 0);
+                _$setProp2(_el$10, "height", 1);
+                _$setProp2(_el$10, "flexShrink", 1);
+                _$setProp2(_el$10, "wrapMode", "none");
+                _$setProp2(_el$10, "truncate", true);
+                _$insert2(_el$10, (() => {
+                  var _c$ = _$memo2(() => !!showAll());
                   return () => _c$() ? "Show less" : hiddenCount() + " more";
                 })());
-                _$effect((_p$) => {
+                _$effect2((_p$) => {
                   var _v$5 = props.theme().text.muted, _v$6 = props.theme().text.muted;
-                  _v$5 !== _p$.e && (_p$.e = _$setProp(_el$1, "fg", _v$5, _p$.e));
-                  _v$6 !== _p$.t && (_p$.t = _$setProp(_el$10, "fg", _v$6, _p$.t));
+                  _v$5 !== _p$.e && (_p$.e = _$setProp2(_el$1, "fg", _v$5, _p$.e));
+                  _v$6 !== _p$.t && (_p$.t = _$setProp2(_el$10, "fg", _v$6, _p$.t));
                   return _p$;
                 }, {
                   e: undefined,
@@ -576,10 +614,10 @@ function SkillsPanel(props) {
         });
       }
     }), null);
-    _$effect((_p$) => {
+    _$effect2((_p$) => {
       var _v$7 = normalColor(), _v$8 = normalColor();
-      _v$7 !== _p$.e && (_p$.e = _$setProp(_el$3, "fg", _v$7, _p$.e));
-      _v$8 !== _p$.t && (_p$.t = _$setProp(_el$4, "fg", _v$8, _p$.t));
+      _v$7 !== _p$.e && (_p$.e = _$setProp2(_el$3, "fg", _v$7, _p$.e));
+      _v$8 !== _p$.t && (_p$.t = _$setProp2(_el$4, "fg", _v$8, _p$.t));
       return _p$;
     }, {
       e: undefined,
@@ -589,19 +627,261 @@ function SkillsPanel(props) {
   })();
 }
 
-// src/components/skills-dialog.tsx
-import { effect as _$effect2 } from "@opentui/solid";
-import { memo as _$memo2 } from "@opentui/solid";
-import { insert as _$insert2 } from "@opentui/solid";
-import { createComponent as _$createComponent2 } from "@opentui/solid";
-import { use as _$use } from "@opentui/solid";
+// src/components/mcp-panel.tsx
 import { createTextNode as _$createTextNode2 } from "@opentui/solid";
 import { insertNode as _$insertNode2 } from "@opentui/solid";
-import { setProp as _$setProp2 } from "@opentui/solid";
-import { createElement as _$createElement2 } from "@opentui/solid";
+import { createComponent as _$createComponent2 } from "@opentui/solid";
+import { effect as _$effect3 } from "@opentui/solid";
+import { insert as _$insert3 } from "@opentui/solid";
+import { memo as _$memo3 } from "@opentui/solid";
+import { setProp as _$setProp3 } from "@opentui/solid";
+import { createElement as _$createElement3 } from "@opentui/solid";
+import { For as For2, Show as Show2, createMemo as createMemo2 } from "solid-js";
+var COLLAPSIBLE_SERVER_COUNT = 2;
+var statusLabel = (status) => {
+  if (status === "connected")
+    return "Connected";
+  if (status === "pending")
+    return "Connecting";
+  if (status === "failed")
+    return "Error";
+  if (status === "disabled")
+    return "Disabled";
+  if (status === "needs_auth")
+    return "Sign in";
+  return status;
+};
+function McpPanel(props) {
+  const [view, mutateView] = props.ctx.storage.store("mcpView", {
+    initial: {
+      open: true
+    }
+  });
+  const collapsible = () => props.servers().length > COLLAPSIBLE_SERVER_COUNT;
+  const open = () => !collapsible() || view.open;
+  const normalColor = () => props.themeMode() === "light" ? "#000000" : "#ffffff";
+  const activeColor = () => props.theme().text.feedback.success.base ?? "#22c55e";
+  const activeCount = createMemo2(() => props.servers().filter((server) => server.status.status === "connected").length);
+  const errorCount = createMemo2(() => props.servers().filter((server) => server.status.status === "failed" || server.status.status === "needs_auth").length);
+  const collapsedSummary = () => {
+    const errors = errorCount();
+    return `(${activeCount()} active${errors > 0 ? `, ${errors} error${errors > 1 ? "s" : ""}` : ""})`;
+  };
+  const dotColor = (server) => {
+    if (props.invoking().has(server.name))
+      return activeColor();
+    switch (server.status.status) {
+      case "failed":
+        return props.theme().text.feedback.error.base;
+      case "needs_auth":
+        return props.theme().text.feedback.warning.base;
+      case "disabled":
+      case "pending":
+        return props.theme().text.muted;
+      default:
+        return normalColor();
+    }
+  };
+  const nameColor = (server) => {
+    switch (server.status.status) {
+      case "failed":
+        return props.theme().text.feedback.error.base;
+      case "needs_auth":
+        return props.theme().text.feedback.warning.base;
+      default:
+        return normalColor();
+    }
+  };
+  const statusColor = (status) => {
+    if (status === "failed")
+      return props.theme().text.feedback.error.base;
+    if (status === "needs_auth")
+      return props.theme().text.feedback.warning.base;
+    return props.theme().text.muted;
+  };
+  const toggle = () => {
+    if (!collapsible())
+      return;
+    mutateView((draft) => {
+      draft.open = !draft.open;
+    }).catch((error) => console.error("Failed to persist MCP sidebar state", error));
+  };
+  return _$createComponent2(Show2, {
+    get when() {
+      return props.servers().length > 0;
+    },
+    get children() {
+      var _el$ = _$createElement3("box"), _el$2 = _$createElement3("box"), _el$4 = _$createElement3("text"), _el$5 = _$createElement3("b"), _el$7 = _$createElement3("text");
+      _$insertNode2(_el$, _el$2);
+      _$setProp3(_el$, "flexDirection", "column");
+      _$setProp3(_el$, "paddingRight", 1);
+      _$insertNode2(_el$2, _el$4);
+      _$insertNode2(_el$2, _el$7);
+      _$setProp3(_el$2, "id", "mcp-panel.header");
+      _$setProp3(_el$2, "width", "100%");
+      _$setProp3(_el$2, "flexDirection", "row");
+      _$setProp3(_el$2, "gap", 1);
+      _$setProp3(_el$2, "onMouseDown", (event) => {
+        if (!collapsible())
+          return;
+        event.preventDefault();
+        event.stopPropagation();
+        toggle();
+      });
+      _$insert3(_el$2, _$createComponent2(Show2, {
+        get when() {
+          return collapsible();
+        },
+        get children() {
+          var _el$3 = _$createElement3("text");
+          _$setProp3(_el$3, "flexShrink", 0);
+          _$insert3(_el$3, () => open() ? "\u25BC" : "\u25B6");
+          _$effect3((_$p) => _$setProp3(_el$3, "fg", normalColor(), _$p));
+          return _el$3;
+        }
+      }), _el$4);
+      _$insertNode2(_el$4, _el$5);
+      _$setProp3(_el$4, "flexShrink", 0);
+      _$insertNode2(_el$5, _$createTextNode2(`MCP`));
+      _$insertNode2(_el$7, _$createTextNode2(`\u2699`));
+      _$setProp3(_el$7, "id", "mcp-panel.manage");
+      _$setProp3(_el$7, "flexShrink", 0);
+      _$setProp3(_el$7, "onMouseDown", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      });
+      _$setProp3(_el$7, "onMouseUp", (event) => {
+        if (event.button !== 0)
+          return;
+        event.preventDefault();
+        event.stopPropagation();
+        props.onManageServers();
+      });
+      _$insert3(_el$2, _$createComponent2(Show2, {
+        get when() {
+          return _$memo3(() => !!collapsible())() && !open();
+        },
+        get children() {
+          var _el$9 = _$createElement3("text");
+          _$setProp3(_el$9, "flexShrink", 0);
+          _$insert3(_el$9, collapsedSummary);
+          _$effect3((_$p) => _$setProp3(_el$9, "fg", props.theme().text.muted, _$p));
+          return _el$9;
+        }
+      }), null);
+      _$insert3(_el$, _$createComponent2(Show2, {
+        get when() {
+          return open();
+        },
+        get children() {
+          return _$createComponent2(For2, {
+            get each() {
+              return props.servers();
+            },
+            children: (server) => {
+              const invoking = () => props.invoking().has(server.name);
+              const used = () => props.used().has(server.name) && !props.dismissed().has(server.name);
+              const retryable = () => server.status.status === "failed" || server.status.status === "disabled";
+              const retry = (event) => {
+                if (!retryable())
+                  return;
+                event.preventDefault();
+                event.stopPropagation();
+                if (event.button !== 0)
+                  return;
+                props.onServerRetry(server);
+              };
+              return (() => {
+                var _el$0 = _$createElement3("box"), _el$1 = _$createElement3("text"), _el$10 = _$createElement3("b"), _el$11 = _$createElement3("text");
+                _$insertNode2(_el$0, _el$1);
+                _$insertNode2(_el$0, _el$11);
+                _$setProp3(_el$0, "width", "100%");
+                _$setProp3(_el$0, "flexDirection", "row");
+                _$setProp3(_el$0, "gap", 1);
+                _$setProp3(_el$0, "minWidth", 0);
+                _$setProp3(_el$0, "onMouseUp", (event) => {
+                  if (event.button !== 0 && event.button !== 1 && event.button !== 2)
+                    return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  props.onServerClick(server);
+                });
+                _$insert3(_el$0, _$createComponent2(ActivityIndicator, {
+                  active: invoking,
+                  used,
+                  color: () => invoking() ? activeColor() : dotColor(server)
+                }), _el$1);
+                _$insertNode2(_el$1, _el$10);
+                _$setProp3(_el$1, "flexGrow", 1);
+                _$setProp3(_el$1, "minWidth", 0);
+                _$setProp3(_el$1, "height", 1);
+                _$setProp3(_el$1, "flexShrink", 1);
+                _$setProp3(_el$1, "wrapMode", "none");
+                _$setProp3(_el$1, "truncate", true);
+                _$insert3(_el$10, () => server.name);
+                _$setProp3(_el$11, "wrapMode", "none");
+                _$setProp3(_el$11, "flexShrink", 0);
+                _$insert3(_el$11, _$createComponent2(Show2, {
+                  get when() {
+                    return retryable();
+                  },
+                  get fallback() {
+                    return statusLabel(server.status.status);
+                  },
+                  get children() {
+                    var _el$12 = _$createElement3("u");
+                    _$insert3(_el$12, () => statusLabel(server.status.status));
+                    return _el$12;
+                  }
+                }));
+                _$effect3((_p$) => {
+                  var _v$3 = `mcp-panel.${server.name}`, _v$4 = nameColor(server), _v$5 = `mcp-panel.${server.name}.status`, _v$6 = statusColor(server.status.status), _v$7 = retryable() ? retry : undefined;
+                  _v$3 !== _p$.e && (_p$.e = _$setProp3(_el$0, "id", _v$3, _p$.e));
+                  _v$4 !== _p$.t && (_p$.t = _$setProp3(_el$1, "fg", _v$4, _p$.t));
+                  _v$5 !== _p$.a && (_p$.a = _$setProp3(_el$11, "id", _v$5, _p$.a));
+                  _v$6 !== _p$.o && (_p$.o = _$setProp3(_el$11, "fg", _v$6, _p$.o));
+                  _v$7 !== _p$.i && (_p$.i = _$setProp3(_el$11, "onMouseUp", _v$7, _p$.i));
+                  return _p$;
+                }, {
+                  e: undefined,
+                  t: undefined,
+                  a: undefined,
+                  o: undefined,
+                  i: undefined
+                });
+                return _el$0;
+              })();
+            }
+          });
+        }
+      }), null);
+      _$effect3((_p$) => {
+        var _v$ = normalColor(), _v$2 = props.theme().text.muted;
+        _v$ !== _p$.e && (_p$.e = _$setProp3(_el$4, "fg", _v$, _p$.e));
+        _v$2 !== _p$.t && (_p$.t = _$setProp3(_el$7, "fg", _v$2, _p$.t));
+        return _p$;
+      }, {
+        e: undefined,
+        t: undefined
+      });
+      return _el$;
+    }
+  });
+}
+
+// src/components/skills-dialog.tsx
+import { effect as _$effect4 } from "@opentui/solid";
+import { memo as _$memo4 } from "@opentui/solid";
+import { insert as _$insert4 } from "@opentui/solid";
+import { createComponent as _$createComponent3 } from "@opentui/solid";
+import { use as _$use } from "@opentui/solid";
+import { createTextNode as _$createTextNode3 } from "@opentui/solid";
+import { insertNode as _$insertNode3 } from "@opentui/solid";
+import { setProp as _$setProp4 } from "@opentui/solid";
+import { createElement as _$createElement4 } from "@opentui/solid";
 import { CliRenderEvents } from "@opentui/core";
 import { useTerminalDimensions } from "@opentui/solid";
-import { For as For2, Show as Show2, createEffect, createSignal as createSignal2, onCleanup } from "solid-js";
+import { For as For3, Show as Show3, createEffect as createEffect2, createSignal as createSignal3, onCleanup as onCleanup2 } from "solid-js";
 var OPTIONS = [{
   key: "switch",
   label: "Show sidebar",
@@ -638,8 +918,8 @@ var OPTIONS = [{
 function SkillsDialog(props) {
   const dims = useTerminalDimensions();
   const theme = () => props.ctx.theme.surface("dialog");
-  const [selected, setSelected] = createSignal2(0);
-  const [pending, setPending] = createSignal2({});
+  const [selected, setSelected] = createSignal3(0);
+  const [pending, setPending] = createSignal3({});
   const value = (key) => pending()[key] ?? props.settings()[key];
   const conflict = () => value("preview") !== "off" && value("preview") === value("mention");
   let scroll;
@@ -691,7 +971,7 @@ function SkillsDialog(props) {
       run: () => change(1)
     }]
   }));
-  createEffect(() => {
+  createEffect2(() => {
     const index = selected();
     const option = OPTIONS[index];
     dims().height;
@@ -705,7 +985,7 @@ function SkillsDialog(props) {
     };
     props.ctx.renderer.once(CliRenderEvents.FRAME, reveal);
     props.ctx.renderer.requestRender();
-    onCleanup(() => props.ctx.renderer.off(CliRenderEvents.FRAME, reveal));
+    onCleanup2(() => props.ctx.renderer.off(CliRenderEvents.FRAME, reveal));
   });
   const click = (event, action) => {
     if (event.button !== 0)
@@ -715,54 +995,54 @@ function SkillsDialog(props) {
     action();
   };
   return (() => {
-    var _el$ = _$createElement2("box"), _el$2 = _$createElement2("box"), _el$3 = _$createElement2("text"), _el$4 = _$createElement2("b"), _el$6 = _$createElement2("text"), _el$8 = _$createElement2("scrollbox"), _el$9 = _$createElement2("box"), _el$0 = _$createElement2("text");
-    _$insertNode2(_el$, _el$2);
-    _$insertNode2(_el$, _el$8);
-    _$insertNode2(_el$, _el$9);
-    _$setProp2(_el$, "width", "100%");
-    _$setProp2(_el$, "paddingBottom", 1);
-    _$insertNode2(_el$2, _el$3);
-    _$insertNode2(_el$2, _el$6);
-    _$setProp2(_el$2, "flexDirection", "row");
-    _$setProp2(_el$2, "paddingX", 4);
-    _$setProp2(_el$2, "flexShrink", 0);
-    _$insertNode2(_el$3, _el$4);
-    _$insertNode2(_el$4, _$createTextNode2(`Skills Sidebar`));
-    _$insertNode2(_el$6, _$createTextNode2(`esc`));
-    _$setProp2(_el$6, "flexGrow", 1);
-    _$setProp2(_el$6, "textAlign", "right");
-    _$setProp2(_el$6, "onMouseUp", (event) => click(event, close));
+    var _el$ = _$createElement4("box"), _el$2 = _$createElement4("box"), _el$3 = _$createElement4("text"), _el$4 = _$createElement4("b"), _el$6 = _$createElement4("text"), _el$8 = _$createElement4("scrollbox"), _el$9 = _$createElement4("box"), _el$0 = _$createElement4("text");
+    _$insertNode3(_el$, _el$2);
+    _$insertNode3(_el$, _el$8);
+    _$insertNode3(_el$, _el$9);
+    _$setProp4(_el$, "width", "100%");
+    _$setProp4(_el$, "paddingBottom", 1);
+    _$insertNode3(_el$2, _el$3);
+    _$insertNode3(_el$2, _el$6);
+    _$setProp4(_el$2, "flexDirection", "row");
+    _$setProp4(_el$2, "paddingX", 4);
+    _$setProp4(_el$2, "flexShrink", 0);
+    _$insertNode3(_el$3, _el$4);
+    _$insertNode3(_el$4, _$createTextNode3(`Skills Sidebar`));
+    _$insertNode3(_el$6, _$createTextNode3(`esc`));
+    _$setProp4(_el$6, "flexGrow", 1);
+    _$setProp4(_el$6, "textAlign", "right");
+    _$setProp4(_el$6, "onMouseUp", (event) => click(event, close));
     _$use((value2) => {
       scroll = value2;
       value2.verticalScrollBar.resetVisibilityControl();
       value2.horizontalScrollBar.resetVisibilityControl();
     }, _el$8);
-    _$setProp2(_el$8, "id", "skills-sider.options");
-    _$setProp2(_el$8, "flexGrow", 1);
-    _$setProp2(_el$8, "minHeight", 0);
-    _$setProp2(_el$8, "width", "100%");
-    _$setProp2(_el$8, "paddingX", 1);
-    _$setProp2(_el$8, "scrollX", false);
-    _$insert2(_el$8, _$createComponent2(For2, {
+    _$setProp4(_el$8, "id", "skills-sider.options");
+    _$setProp4(_el$8, "flexGrow", 1);
+    _$setProp4(_el$8, "minHeight", 0);
+    _$setProp4(_el$8, "width", "100%");
+    _$setProp4(_el$8, "paddingX", 1);
+    _$setProp4(_el$8, "scrollX", false);
+    _$insert4(_el$8, _$createComponent3(For3, {
       each: OPTIONS,
       children: (option, index) => {
         const active = () => selected() === index();
         const invalid = () => conflict() && (option.key === "preview" || option.key === "mention");
-        return [_$createComponent2(Show2, {
+        return [_$createComponent3(Show3, {
           get when() {
             return index() === 0 || OPTIONS[index() - 1].category !== option.category;
           },
           get children() {
-            var _el$1 = _$createElement2("box"), _el$10 = _$createElement2("text"), _el$11 = _$createElement2("b");
-            _$insertNode2(_el$1, _el$10);
-            _$setProp2(_el$1, "paddingLeft", 3);
-            _$setProp2(_el$1, "flexShrink", 0);
-            _$insertNode2(_el$10, _el$11);
-            _$insert2(_el$11, () => option.category);
-            _$effect2((_p$) => {
+            var _el$1 = _$createElement4("box"), _el$10 = _$createElement4("text"), _el$11 = _$createElement4("b");
+            _$insertNode3(_el$1, _el$10);
+            _$setProp4(_el$1, "paddingLeft", 3);
+            _$setProp4(_el$1, "flexShrink", 0);
+            _$insertNode3(_el$10, _el$11);
+            _$insert4(_el$11, () => option.category);
+            _$effect4((_p$) => {
               var _v$7 = index() > 0 ? 1 : 0, _v$8 = theme().hue.accent[200];
-              _v$7 !== _p$.e && (_p$.e = _$setProp2(_el$1, "paddingTop", _v$7, _p$.e));
-              _v$8 !== _p$.t && (_p$.t = _$setProp2(_el$10, "fg", _v$8, _p$.t));
+              _v$7 !== _p$.e && (_p$.e = _$setProp4(_el$1, "paddingTop", _v$7, _p$.e));
+              _v$8 !== _p$.t && (_p$.t = _$setProp4(_el$10, "fg", _v$8, _p$.t));
               return _p$;
             }, {
               e: undefined,
@@ -771,38 +1051,38 @@ function SkillsDialog(props) {
             return _el$1;
           }
         }), (() => {
-          var _el$12 = _$createElement2("box"), _el$13 = _$createElement2("text"), _el$14 = _$createElement2("text");
-          _$insertNode2(_el$12, _el$13);
-          _$insertNode2(_el$12, _el$14);
-          _$setProp2(_el$12, "width", "100%");
-          _$setProp2(_el$12, "flexDirection", "row");
-          _$setProp2(_el$12, "columnGap", 1);
-          _$setProp2(_el$12, "paddingLeft", 3);
-          _$setProp2(_el$12, "paddingRight", 2);
-          _$setProp2(_el$12, "height", 1);
-          _$setProp2(_el$12, "flexShrink", 0);
-          _$setProp2(_el$12, "onMouseMove", () => setSelected(index()));
-          _$setProp2(_el$12, "onMouseDown", (event) => click(event, () => setSelected(index())));
-          _$setProp2(_el$12, "onMouseUp", (event) => click(event, () => {
+          var _el$12 = _$createElement4("box"), _el$13 = _$createElement4("text"), _el$14 = _$createElement4("text");
+          _$insertNode3(_el$12, _el$13);
+          _$insertNode3(_el$12, _el$14);
+          _$setProp4(_el$12, "width", "100%");
+          _$setProp4(_el$12, "flexDirection", "row");
+          _$setProp4(_el$12, "columnGap", 1);
+          _$setProp4(_el$12, "paddingLeft", 3);
+          _$setProp4(_el$12, "paddingRight", 2);
+          _$setProp4(_el$12, "height", 1);
+          _$setProp4(_el$12, "flexShrink", 0);
+          _$setProp4(_el$12, "onMouseMove", () => setSelected(index()));
+          _$setProp4(_el$12, "onMouseDown", (event) => click(event, () => setSelected(index())));
+          _$setProp4(_el$12, "onMouseUp", (event) => click(event, () => {
             setSelected(index());
             change(1, option);
           }));
-          _$setProp2(_el$13, "flexShrink", 0);
-          _$insert2(_el$13, () => option.label ?? option.key);
-          _$setProp2(_el$14, "flexGrow", 1);
-          _$setProp2(_el$14, "minWidth", 0);
-          _$setProp2(_el$14, "height", 1);
-          _$setProp2(_el$14, "flexShrink", 1);
-          _$setProp2(_el$14, "wrapMode", "none");
-          _$setProp2(_el$14, "truncate", true);
-          _$setProp2(_el$14, "textAlign", "right");
-          _$insert2(_el$14, () => (option.labels ?? option.values)[option.values.indexOf(value(option.key))]);
-          _$effect2((_p$) => {
+          _$setProp4(_el$13, "flexShrink", 0);
+          _$insert4(_el$13, () => option.label ?? option.key);
+          _$setProp4(_el$14, "flexGrow", 1);
+          _$setProp4(_el$14, "minWidth", 0);
+          _$setProp4(_el$14, "height", 1);
+          _$setProp4(_el$14, "flexShrink", 1);
+          _$setProp4(_el$14, "wrapMode", "none");
+          _$setProp4(_el$14, "truncate", true);
+          _$setProp4(_el$14, "textAlign", "right");
+          _$insert4(_el$14, () => (option.labels ?? option.values)[option.values.indexOf(value(option.key))]);
+          _$effect4((_p$) => {
             var _v$9 = `skills-sider.${option.key}`, _v$0 = active() ? theme().background.action.primary.focused : undefined, _v$1 = active() ? theme().text.action.primary.focused : theme().text.base, _v$10 = invalid() ? theme().text.feedback.error.base : active() ? theme().text.action.primary.focused : theme().text.muted;
-            _v$9 !== _p$.e && (_p$.e = _$setProp2(_el$12, "id", _v$9, _p$.e));
-            _v$0 !== _p$.t && (_p$.t = _$setProp2(_el$12, "backgroundColor", _v$0, _p$.t));
-            _v$1 !== _p$.a && (_p$.a = _$setProp2(_el$13, "fg", _v$1, _p$.a));
-            _v$10 !== _p$.o && (_p$.o = _$setProp2(_el$14, "fg", _v$10, _p$.o));
+            _v$9 !== _p$.e && (_p$.e = _$setProp4(_el$12, "id", _v$9, _p$.e));
+            _v$0 !== _p$.t && (_p$.t = _$setProp4(_el$12, "backgroundColor", _v$0, _p$.t));
+            _v$1 !== _p$.a && (_p$.a = _$setProp4(_el$13, "fg", _v$1, _p$.a));
+            _v$10 !== _p$.o && (_p$.o = _$setProp4(_el$14, "fg", _v$10, _p$.o));
             return _p$;
           }, {
             e: undefined,
@@ -814,22 +1094,22 @@ function SkillsDialog(props) {
         })()];
       }
     }));
-    _$insertNode2(_el$9, _el$0);
-    _$setProp2(_el$9, "paddingX", 4);
-    _$setProp2(_el$9, "flexShrink", 0);
-    _$setProp2(_el$0, "width", "100%");
-    _$setProp2(_el$0, "height", 1);
-    _$setProp2(_el$0, "wrapMode", "none");
-    _$setProp2(_el$0, "truncate", true);
-    _$insert2(_el$0, () => conflict() ? "Button conflict \xB7 change not saved" : "\u2191/\u2193 select \xB7 \u2190/\u2192 / enter change");
-    _$effect2((_p$) => {
+    _$insertNode3(_el$9, _el$0);
+    _$setProp4(_el$9, "paddingX", 4);
+    _$setProp4(_el$9, "flexShrink", 0);
+    _$setProp4(_el$0, "width", "100%");
+    _$setProp4(_el$0, "height", 1);
+    _$setProp4(_el$0, "wrapMode", "none");
+    _$setProp4(_el$0, "truncate", true);
+    _$insert4(_el$0, () => conflict() ? "Button conflict \xB7 change not saved" : "\u2191/\u2193 select \xB7 \u2190/\u2192 / enter change");
+    _$effect4((_p$) => {
       var _v$ = Math.max(1, Math.min(17, dims().height - 4)), _v$2 = dims().height < 12 ? 0 : 1, _v$3 = theme().background.base, _v$4 = theme().text.base, _v$5 = theme().text.muted, _v$6 = conflict() ? theme().text.feedback.error.base : theme().text.muted;
-      _v$ !== _p$.e && (_p$.e = _$setProp2(_el$, "height", _v$, _p$.e));
-      _v$2 !== _p$.t && (_p$.t = _$setProp2(_el$, "gap", _v$2, _p$.t));
-      _v$3 !== _p$.a && (_p$.a = _$setProp2(_el$, "backgroundColor", _v$3, _p$.a));
-      _v$4 !== _p$.o && (_p$.o = _$setProp2(_el$3, "fg", _v$4, _p$.o));
-      _v$5 !== _p$.i && (_p$.i = _$setProp2(_el$6, "fg", _v$5, _p$.i));
-      _v$6 !== _p$.n && (_p$.n = _$setProp2(_el$0, "fg", _v$6, _p$.n));
+      _v$ !== _p$.e && (_p$.e = _$setProp4(_el$, "height", _v$, _p$.e));
+      _v$2 !== _p$.t && (_p$.t = _$setProp4(_el$, "gap", _v$2, _p$.t));
+      _v$3 !== _p$.a && (_p$.a = _$setProp4(_el$, "backgroundColor", _v$3, _p$.a));
+      _v$4 !== _p$.o && (_p$.o = _$setProp4(_el$3, "fg", _v$4, _p$.o));
+      _v$5 !== _p$.i && (_p$.i = _$setProp4(_el$6, "fg", _v$5, _p$.i));
+      _v$6 !== _p$.n && (_p$.n = _$setProp4(_el$0, "fg", _v$6, _p$.n));
       return _p$;
     }, {
       e: undefined,
@@ -860,9 +1140,66 @@ function openUrl(url) {
   spawn(command, args, { detached: true, stdio: "ignore" }).unref();
 }
 
+// src/mcp-data.ts
+var ACTIVE_TOOL_STATUSES = new Set(["running", "streaming", "pending"]);
+var SETTLED_TOOL_STATUSES = new Set(["completed", "error", "failed"]);
+function mcpToolServerName(name, serverNames = []) {
+  if (typeof name !== "string" || name.length === 0)
+    return;
+  if (name.startsWith("mcp__")) {
+    const parts = name.split("__");
+    if (parts[0] === "mcp" && parts[1] && parts[2])
+      return parts[1];
+  }
+  let matched;
+  for (const server of serverNames) {
+    if (!server || !name.startsWith(`${server}_`) || name.length === server.length + 1)
+      continue;
+    if (matched === undefined || server.length > matched.length)
+      matched = server;
+  }
+  return matched;
+}
+function collectMcpServers(messages, active, serverNames) {
+  const servers = new Map;
+  const names = [...new Set(serverNames.filter((name) => typeof name === "string" && name.length > 0))].sort((a, b) => b.length - a.length);
+  for (const message of messages) {
+    const m = message;
+    if (m?.type === "compaction" && m.status === "completed") {
+      servers.clear();
+      continue;
+    }
+    if (m?.type !== "assistant" || !Array.isArray(m.content))
+      continue;
+    for (const entry of m.content) {
+      const part = entry;
+      if (part?.type !== "tool" || !part.state)
+        continue;
+      const status = typeof part.state.status === "string" ? part.state.status : undefined;
+      if (!status)
+        continue;
+      const matches2 = active ? ACTIVE_TOOL_STATUSES.has(status) : SETTLED_TOOL_STATUSES.has(status);
+      if (!matches2)
+        continue;
+      const server = mcpToolServerName(part.name, names);
+      if (server)
+        servers.set(server, (servers.get(server) ?? 0) + 1);
+    }
+  }
+  return servers;
+}
+function extractInvokingMcpServers(messages, serverNames = []) {
+  return new Set(collectMcpServers(messages, true, serverNames).keys());
+}
+function extractUsedMcpCallCounts(messages, serverNames = []) {
+  return collectMcpServers(messages, false, serverNames);
+}
+
 // src/tui.tsx
 var EMPTY_LOADED_SKILLS = new Set;
 var EMPTY_INVOKING_SKILLS = new Set;
+var EMPTY_MCP_SERVERS = new Set;
+var EMPTY_DISMISSED_IDS = new Set;
 var definePlugin = (plugin) => plugin;
 var locationKey = (location) => JSON.stringify([location.directory, location.workspaceID]);
 function createMarkdownSyntax(theme, owner) {
@@ -957,7 +1294,7 @@ function SkillPreviewDialog(props) {
       }
     }]
   }));
-  const [separatorWidth, setSeparatorWidth] = createSignal3(0);
+  const [separatorWidth, setSeparatorWidth] = createSignal4(0);
   const separator = () => {
     const label = " provided by plugin ";
     const dashes = Math.max(0, separatorWidth() - label.length);
@@ -966,15 +1303,15 @@ function SkillPreviewDialog(props) {
   };
   let markdown;
   const scene = useRenderer();
-  const syntaxStyle = createMemo2(() => createMarkdownSyntax(props.theme(), scene.nativeScene));
-  createEffect2((previous) => {
+  const syntaxStyle = createMemo3(() => createMarkdownSyntax(props.theme(), scene.nativeScene));
+  createEffect3((previous) => {
     const style = syntaxStyle();
     if (markdown)
       updateMarkdownCode(markdown, style);
     previous?.destroy();
     return style;
   });
-  onCleanup2(() => syntaxStyle().destroy());
+  onCleanup3(() => syntaxStyle().destroy());
   const background = () => props.theme().surface("dialog").background.base;
   const onPreviewMouseUp = (event) => {
     const url = resolveLinkToOpen(event, () => props.renderer.getSelection() !== null, props.renderer.getLinkAt);
@@ -1008,80 +1345,80 @@ ${props.skill.content}`;
     return tokens === undefined ? "-" : `~${formatTokenCount(tokens)} tok`;
   };
   return (() => {
-    var _el$ = _$createElement3("box"), _el$2 = _$createElement3("scrollbox"), _el$3 = _$createElement3("text"), _el$4 = _$createElement3("text"), _el$5 = _$createElement3("text"), _el$6 = _$createElement3("box"), _el$7 = _$createElement3("text"), _el$8 = _$createElement3("markdown");
-    _$insertNode3(_el$, _el$2);
-    _$setProp3(_el$, "flexDirection", "column");
-    _$setProp3(_el$, "paddingBottom", 1);
-    _$setProp3(_el$, "paddingLeft", 2);
-    _$setProp3(_el$, "paddingRight", 2);
-    _$setProp3(_el$, "width", "100%");
-    _$insertNode3(_el$2, _el$3);
-    _$insertNode3(_el$2, _el$4);
-    _$insertNode3(_el$2, _el$5);
-    _$insertNode3(_el$2, _el$6);
-    _$insertNode3(_el$2, _el$8);
+    var _el$ = _$createElement5("box"), _el$2 = _$createElement5("scrollbox"), _el$3 = _$createElement5("text"), _el$4 = _$createElement5("text"), _el$5 = _$createElement5("text"), _el$6 = _$createElement5("box"), _el$7 = _$createElement5("text"), _el$8 = _$createElement5("markdown");
+    _$insertNode4(_el$, _el$2);
+    _$setProp5(_el$, "flexDirection", "column");
+    _$setProp5(_el$, "paddingBottom", 1);
+    _$setProp5(_el$, "paddingLeft", 2);
+    _$setProp5(_el$, "paddingRight", 2);
+    _$setProp5(_el$, "width", "100%");
+    _$insertNode4(_el$2, _el$3);
+    _$insertNode4(_el$2, _el$4);
+    _$insertNode4(_el$2, _el$5);
+    _$insertNode4(_el$2, _el$6);
+    _$insertNode4(_el$2, _el$8);
     _$use2((scrollbox) => {
       scrollbox.verticalScrollBar.resetVisibilityControl();
       scrollbox.horizontalScrollBar.resetVisibilityControl();
     }, _el$2);
-    _$setProp3(_el$2, "width", "100%");
-    _$setProp3(_el$2, "flexGrow", 1);
-    _$setProp3(_el$2, "minHeight", 0);
-    _$setProp3(_el$2, "paddingRight", 1);
-    _$setProp3(_el$2, "scrollX", false);
-    _$setProp3(_el$3, "width", "100%");
-    _$setProp3(_el$3, "flexShrink", 0);
-    _$setProp3(_el$3, "wrapMode", "char");
-    _$insert3(_el$3, () => `id: ${props.skill.id}`);
-    _$setProp3(_el$4, "width", "100%");
-    _$setProp3(_el$4, "flexShrink", 0);
-    _$setProp3(_el$4, "wrapMode", "char");
-    _$insert3(_el$4, () => `stats: chars ${chars} \xB7 list entry ${tok("listing")} \xB7 load cost ${tok("load-delta")} \xB7 total cost ${tok("loaded-total")}`);
-    _$setProp3(_el$5, "width", "100%");
-    _$setProp3(_el$5, "flexShrink", 0);
-    _$setProp3(_el$5, "wrapMode", "char");
-    _$insert3(_el$5, `path: ${source}`);
-    _$insertNode3(_el$6, _el$7);
-    _$setProp3(_el$6, "id", "skills-preview.separator");
-    _$setProp3(_el$6, "width", "100%");
-    _$setProp3(_el$6, "flexShrink", 0);
-    _$setProp3(_el$6, "marginBottom", 1);
-    _$setProp3(_el$6, "onSizeChange", function() {
+    _$setProp5(_el$2, "width", "100%");
+    _$setProp5(_el$2, "flexGrow", 1);
+    _$setProp5(_el$2, "minHeight", 0);
+    _$setProp5(_el$2, "paddingRight", 1);
+    _$setProp5(_el$2, "scrollX", false);
+    _$setProp5(_el$3, "width", "100%");
+    _$setProp5(_el$3, "flexShrink", 0);
+    _$setProp5(_el$3, "wrapMode", "char");
+    _$insert5(_el$3, () => `id: ${props.skill.id}`);
+    _$setProp5(_el$4, "width", "100%");
+    _$setProp5(_el$4, "flexShrink", 0);
+    _$setProp5(_el$4, "wrapMode", "char");
+    _$insert5(_el$4, () => `stats: chars ${chars} \xB7 list entry ${tok("listing")} \xB7 load cost ${tok("load-delta")} \xB7 total cost ${tok("loaded-total")}`);
+    _$setProp5(_el$5, "width", "100%");
+    _$setProp5(_el$5, "flexShrink", 0);
+    _$setProp5(_el$5, "wrapMode", "char");
+    _$insert5(_el$5, `path: ${source}`);
+    _$insertNode4(_el$6, _el$7);
+    _$setProp5(_el$6, "id", "skills-preview.separator");
+    _$setProp5(_el$6, "width", "100%");
+    _$setProp5(_el$6, "flexShrink", 0);
+    _$setProp5(_el$6, "marginBottom", 1);
+    _$setProp5(_el$6, "onSizeChange", function() {
       setSeparatorWidth(this.width);
     });
-    _$setProp3(_el$7, "width", "100%");
-    _$setProp3(_el$7, "flexShrink", 0);
-    _$setProp3(_el$7, "wrapMode", "char");
+    _$setProp5(_el$7, "width", "100%");
+    _$setProp5(_el$7, "flexShrink", 0);
+    _$setProp5(_el$7, "wrapMode", "char");
     _$use2((renderable) => {
       markdown = renderable;
       updateMarkdownCode(renderable, syntaxStyle());
     }, _el$8);
-    _$setProp3(_el$8, "width", "100%");
-    _$setProp3(_el$8, "content", content);
-    _$setProp3(_el$8, "tableOptions", {
+    _$setProp5(_el$8, "width", "100%");
+    _$setProp5(_el$8, "content", content);
+    _$setProp5(_el$8, "tableOptions", {
       wrapMode: "char"
     });
-    _$setProp3(_el$8, "onMouseUp", onPreviewMouseUp);
-    _$effect3((_p$) => {
+    _$setProp5(_el$8, "onMouseUp", onPreviewMouseUp);
+    _$effect5((_p$) => {
       var _v$ = Math.max(1, dims().height - 4), _v$2 = background(), _v$3 = props.theme().text.muted, _v$4 = background(), _v$5 = TextAttributes.ITALIC, _v$6 = props.theme().text.muted, _v$7 = background(), _v$8 = TextAttributes.ITALIC, _v$9 = props.theme().text.muted, _v$0 = background(), _v$1 = TextAttributes.ITALIC, _v$10 = separator(), _v$11 = props.theme().text.muted, _v$12 = background(), _v$13 = TextAttributes.ITALIC, _v$14 = syntaxStyle(), _v$15 = props.theme().markdown.text, _v$16 = background();
-      _v$ !== _p$.e && (_p$.e = _$setProp3(_el$, "height", _v$, _p$.e));
-      _v$2 !== _p$.t && (_p$.t = _$setProp3(_el$, "backgroundColor", _v$2, _p$.t));
-      _v$3 !== _p$.a && (_p$.a = _$setProp3(_el$3, "fg", _v$3, _p$.a));
-      _v$4 !== _p$.o && (_p$.o = _$setProp3(_el$3, "bg", _v$4, _p$.o));
-      _v$5 !== _p$.i && (_p$.i = _$setProp3(_el$3, "attributes", _v$5, _p$.i));
-      _v$6 !== _p$.n && (_p$.n = _$setProp3(_el$4, "fg", _v$6, _p$.n));
-      _v$7 !== _p$.s && (_p$.s = _$setProp3(_el$4, "bg", _v$7, _p$.s));
-      _v$8 !== _p$.h && (_p$.h = _$setProp3(_el$4, "attributes", _v$8, _p$.h));
-      _v$9 !== _p$.r && (_p$.r = _$setProp3(_el$5, "fg", _v$9, _p$.r));
-      _v$0 !== _p$.d && (_p$.d = _$setProp3(_el$5, "bg", _v$0, _p$.d));
-      _v$1 !== _p$.l && (_p$.l = _$setProp3(_el$5, "attributes", _v$1, _p$.l));
-      _v$10 !== _p$.u && (_p$.u = _$setProp3(_el$7, "content", _v$10, _p$.u));
-      _v$11 !== _p$.c && (_p$.c = _$setProp3(_el$7, "fg", _v$11, _p$.c));
-      _v$12 !== _p$.w && (_p$.w = _$setProp3(_el$7, "bg", _v$12, _p$.w));
-      _v$13 !== _p$.m && (_p$.m = _$setProp3(_el$7, "attributes", _v$13, _p$.m));
-      _v$14 !== _p$.f && (_p$.f = _$setProp3(_el$8, "syntaxStyle", _v$14, _p$.f));
-      _v$15 !== _p$.y && (_p$.y = _$setProp3(_el$8, "fg", _v$15, _p$.y));
-      _v$16 !== _p$.g && (_p$.g = _$setProp3(_el$8, "bg", _v$16, _p$.g));
+      _v$ !== _p$.e && (_p$.e = _$setProp5(_el$, "height", _v$, _p$.e));
+      _v$2 !== _p$.t && (_p$.t = _$setProp5(_el$, "backgroundColor", _v$2, _p$.t));
+      _v$3 !== _p$.a && (_p$.a = _$setProp5(_el$3, "fg", _v$3, _p$.a));
+      _v$4 !== _p$.o && (_p$.o = _$setProp5(_el$3, "bg", _v$4, _p$.o));
+      _v$5 !== _p$.i && (_p$.i = _$setProp5(_el$3, "attributes", _v$5, _p$.i));
+      _v$6 !== _p$.n && (_p$.n = _$setProp5(_el$4, "fg", _v$6, _p$.n));
+      _v$7 !== _p$.s && (_p$.s = _$setProp5(_el$4, "bg", _v$7, _p$.s));
+      _v$8 !== _p$.h && (_p$.h = _$setProp5(_el$4, "attributes", _v$8, _p$.h));
+      _v$9 !== _p$.r && (_p$.r = _$setProp5(_el$5, "fg", _v$9, _p$.r));
+      _v$0 !== _p$.d && (_p$.d = _$setProp5(_el$5, "bg", _v$0, _p$.d));
+      _v$1 !== _p$.l && (_p$.l = _$setProp5(_el$5, "attributes", _v$1, _p$.l));
+      _v$10 !== _p$.u && (_p$.u = _$setProp5(_el$7, "content", _v$10, _p$.u));
+      _v$11 !== _p$.c && (_p$.c = _$setProp5(_el$7, "fg", _v$11, _p$.c));
+      _v$12 !== _p$.w && (_p$.w = _$setProp5(_el$7, "bg", _v$12, _p$.w));
+      _v$13 !== _p$.m && (_p$.m = _$setProp5(_el$7, "attributes", _v$13, _p$.m));
+      _v$14 !== _p$.f && (_p$.f = _$setProp5(_el$8, "syntaxStyle", _v$14, _p$.f));
+      _v$15 !== _p$.y && (_p$.y = _$setProp5(_el$8, "fg", _v$15, _p$.y));
+      _v$16 !== _p$.g && (_p$.g = _$setProp5(_el$8, "bg", _v$16, _p$.g));
       return _p$;
     }, {
       e: undefined,
@@ -1107,7 +1444,7 @@ ${props.skill.content}`;
   })();
 }
 var tui_default = definePlugin({
-  id: "opencode-skills-tui",
+  id: "opencode-skills-mcp-tui",
   setup(ctx) {
     const [ui, mutateUI] = ctx.storage.memory("prefs", {
       initial: {
@@ -1152,13 +1489,19 @@ var tui_default = definePlugin({
         });
       });
     };
-    const [loadedBySession, setLoadedBySession] = createSignal3(new Map);
-    const [invokingBySession, setInvokingBySession] = createSignal3(new Map);
-    const [fileSamples, setFileSamples] = createSignal3(new Map);
+    const [loadedBySession, setLoadedBySession] = createSignal4(new Map);
+    const [invokingBySession, setInvokingBySession] = createSignal4(new Map);
+    const [invokingMcpBySession, setInvokingMcpBySession] = createSignal4(new Map);
+    const [usedMcpBySession, setUsedMcpBySession] = createSignal4(new Map);
+    const [dismissedSkillsBySession, setDismissedSkillsBySession] = createSignal4(new Map);
+    const [dismissedMcpBySession, setDismissedMcpBySession] = createSignal4(new Map);
+    const mcpUsedCountsBySession = new Map;
+    const retryingMcpBySession = new Map;
+    const [fileSamples, setFileSamples] = createSignal4(new Map);
     const sampling = new Map;
     const backfilled = new Set;
     const backfilling = new Map;
-    const [refreshByLocation, setRefreshByLocation] = createSignal3(new Map);
+    const [refreshByLocation, setRefreshByLocation] = createSignal4(new Map);
     const compactionBySession = new Map;
     const deletedSessions = new Set;
     let disposed = false;
@@ -1225,6 +1568,36 @@ var tui_default = definePlugin({
         return next;
       });
     };
+    const applyInvokingMcp = (sessionID, invoking) => {
+      if (disposed || deletedSessions.has(sessionID))
+        return;
+      setInvokingMcpBySession((current) => {
+        const previous = current.get(sessionID);
+        if (previous && previous.size === invoking.size && [...invoking].every((name) => previous.has(name)))
+          return current;
+        const next = new Map(current);
+        if (invoking.size === 0)
+          next.delete(sessionID);
+        else
+          next.set(sessionID, invoking);
+        return next;
+      });
+    };
+    const applyUsedMcp = (sessionID, used) => {
+      if (disposed || deletedSessions.has(sessionID))
+        return;
+      setUsedMcpBySession((current) => {
+        const previous = current.get(sessionID);
+        if (previous && previous.size === used.size && [...used].every((name) => previous.has(name)))
+          return current;
+        const next = new Map(current);
+        if (used.size === 0)
+          next.delete(sessionID);
+        else
+          next.set(sessionID, used);
+        return next;
+      });
+    };
     const resetInvoking = (sessionID) => {
       setInvokingBySession((current) => {
         if (!current.has(sessionID))
@@ -1233,6 +1606,62 @@ var tui_default = definePlugin({
         next.delete(sessionID);
         return next;
       });
+      setInvokingMcpBySession((current) => {
+        if (!current.has(sessionID))
+          return current;
+        const next = new Map(current);
+        next.delete(sessionID);
+        return next;
+      });
+    };
+    const dismissKey = (setter, sessionID, key) => {
+      if (disposed || deletedSessions.has(sessionID))
+        return;
+      setter((current) => {
+        const keys = current.get(sessionID);
+        if (keys?.has(key))
+          return current;
+        const next = new Map(current);
+        next.set(sessionID, new Set(keys).add(key));
+        return next;
+      });
+    };
+    const undismissKeys = (setter, sessionID, keysToRemove) => {
+      const remove = new Set(keysToRemove);
+      if (remove.size === 0)
+        return;
+      setter((current) => {
+        const keys = current.get(sessionID);
+        if (!keys)
+          return current;
+        const nextKeys = new Set(keys);
+        let changed = false;
+        for (const key of remove)
+          if (nextKeys.delete(key))
+            changed = true;
+        if (!changed)
+          return current;
+        const next = new Map(current);
+        if (nextKeys.size === 0)
+          next.delete(sessionID);
+        else
+          next.set(sessionID, nextKeys);
+        return next;
+      });
+    };
+    const clearDismissedSession = (setter, sessionID) => {
+      setter((current) => {
+        if (!current.has(sessionID))
+          return current;
+        const next = new Map(current);
+        next.delete(sessionID);
+        return next;
+      });
+    };
+    const resetDismissed = (sessionID) => {
+      clearDismissedSession(setDismissedSkillsBySession, sessionID);
+      clearDismissedSession(setDismissedMcpBySession, sessionID);
+      mcpUsedCountsBySession.delete(sessionID);
     };
     const resetLoaded = (sessionID) => {
       backfilling.get(sessionID)?.abort();
@@ -1245,6 +1674,14 @@ var tui_default = definePlugin({
         next.delete(sessionID);
         return next;
       });
+      setUsedMcpBySession((current) => {
+        if (!current.has(sessionID))
+          return current;
+        const next = new Map(current);
+        next.delete(sessionID);
+        return next;
+      });
+      resetDismissed(sessionID);
     };
     const applyLoads = (sessionID, state) => {
       if (disposed || deletedSessions.has(sessionID))
@@ -1286,11 +1723,11 @@ var tui_default = definePlugin({
 `);
         } catch {}
       }
-      const previewSkill = createMemo2(() => ({
+      const previewSkill = createMemo3(() => ({
         ...skill,
         fileSamples: fileSamples().get(sampleKey(skill, location))
       }));
-      return _$createComponent3(SkillPreviewDialog, {
+      return _$createComponent4(SkillPreviewDialog, {
         ctx,
         get skill() {
           return previewSkill();
@@ -1519,7 +1956,7 @@ var tui_default = definePlugin({
         return;
       stopNativeSelection?.();
       ctx.renderer.clearSelection();
-      ctx.ui.dialog.show(() => _$createComponent3(SkillsDialog, {
+      ctx.ui.dialog.show(() => _$createComponent4(SkillsDialog, {
         ctx,
         settings,
         onChange: changeSettings
@@ -1532,7 +1969,7 @@ var tui_default = definePlugin({
     ctx.keymap.layer(() => ({
       mode: "global",
       commands: [{
-        id: "opencode-skills-tui.sider",
+        id: "opencode-skills-mcp-tui.sider",
         title: "Skills Sidebar",
         description: "Configure the skills sidebar",
         group: "Skills",
@@ -1544,10 +1981,10 @@ var tui_default = definePlugin({
       }]
     }));
     const unregisterSlot = ctx.ui.slot({
-      append: "sidebar.content",
+      prepend: "sidebar.content",
       render: (input) => {
-        const session = createMemo2(() => ctx.data.session.get(input.sessionID));
-        createEffect2(() => {
+        const session = createMemo3(() => ctx.data.session.get(input.sessionID));
+        createEffect3(() => {
           const location = session()?.location;
           if (!location || disposed)
             return;
@@ -1556,8 +1993,9 @@ var tui_default = definePlugin({
             workspaceID: location.workspaceID
           });
         });
-        const panel = createMemo2(() => skillsView(input.sessionID, settings().scope, loadedBySession().get(input.sessionID) ?? EMPTY_LOADED_SKILLS));
-        createEffect2(() => {
+        const panel = createMemo3(() => skillsView(input.sessionID, settings().scope, loadedBySession().get(input.sessionID) ?? EMPTY_LOADED_SKILLS));
+        const mcpServers = createMemo3(() => ctx.data.location.mcp?.server?.list(session()?.location) ?? []);
+        createEffect3(() => {
           const location = session()?.location;
           const token = settings().token;
           if (!location || disposed || settings().switch !== "on" || token !== "load-delta" && token !== "loaded-total")
@@ -1565,44 +2003,142 @@ var tui_default = definePlugin({
           for (const skill of panel().skills)
             ensureFileSamples(skill, location);
         });
-        createEffect2(() => {
+        createEffect3(() => {
           const messages = ctx.data.session.message.list(input.sessionID);
+          const serverNames = mcpServers().map((server) => server.name);
+          const invokingSkills = extractInvokingSkillIDs(messages);
           applyLoads(input.sessionID, extractSkillLoadState(messages));
-          applyInvoking(input.sessionID, extractInvokingSkillIDs(messages));
+          applyInvoking(input.sessionID, invokingSkills);
+          undismissKeys(setDismissedSkillsBySession, input.sessionID, invokingSkills);
+          const invokingMcp = extractInvokingMcpServers(messages, serverNames);
+          applyInvokingMcp(input.sessionID, invokingMcp);
+          undismissKeys(setDismissedMcpBySession, input.sessionID, invokingMcp);
+          const usedCounts = extractUsedMcpCallCounts(messages, serverNames);
+          applyUsedMcp(input.sessionID, new Set(usedCounts.keys()));
+          const previousCounts = mcpUsedCountsBySession.get(input.sessionID);
+          const newlySettled = [];
+          for (const [name, count] of usedCounts) {
+            if (count > (previousCounts?.get(name) ?? 0))
+              newlySettled.push(name);
+          }
+          if (usedCounts.size === 0)
+            mcpUsedCountsBySession.delete(input.sessionID);
+          else
+            mcpUsedCountsBySession.set(input.sessionID, new Map(usedCounts));
+          if (newlySettled.length > 0)
+            undismissKeys(setDismissedMcpBySession, input.sessionID, newlySettled);
           ensureBackfill(input.sessionID);
         });
-        return _$createComponent3(Show3, {
-          get when() {
-            return settings().switch === "on";
-          },
-          get children() {
-            return _$createComponent3(SkillsPanel, {
-              skills: () => panel().skills,
-              modelVisibleCount: () => panel().modelVisibleCount,
-              registeredCount: () => panel().registeredCount,
-              scope: () => settings().scope,
-              showState: () => settings().state === "on",
-              tokenMode: () => settings().token,
-              emptyMessage: () => panel().emptyMessage,
-              loadedIDs: () => loadedBySession().get(input.sessionID) ?? EMPTY_LOADED_SKILLS,
-              invokingIDs: () => invokingBySession().get(input.sessionID) ?? EMPTY_INVOKING_SKILLS,
-              theme: () => ctx.theme,
-              themeMode: () => ctx.themeMode,
-              collapsed: () => ui.collapsed,
-              onToggle: toggleCollapsed,
-              onSkillClick: (skill, button) => {
-                const click = ["left-click", "middle-click", "right-click"][button];
-                if (settings().mention === click) {
+        return (() => {
+          var _el$9 = _$createElement5("box");
+          _$setProp5(_el$9, "flexDirection", "column");
+          _$setProp5(_el$9, "gap", 1);
+          _$insert5(_el$9, _$createComponent4(Show4, {
+            get when() {
+              return mcpServers().length > 0;
+            },
+            get children() {
+              return _$createComponent4(McpPanel, {
+                ctx,
+                servers: mcpServers,
+                invoking: () => invokingMcpBySession().get(input.sessionID) ?? EMPTY_MCP_SERVERS,
+                used: () => usedMcpBySession().get(input.sessionID) ?? EMPTY_MCP_SERVERS,
+                dismissed: () => dismissedMcpBySession().get(input.sessionID) ?? EMPTY_DISMISSED_IDS,
+                onServerClick: (server) => {
+                  const sessionID = input.sessionID;
+                  const used = usedMcpBySession().get(sessionID)?.has(server.name) ?? false;
+                  const invoking = invokingMcpBySession().get(sessionID)?.has(server.name) ?? false;
+                  const dismissed = dismissedMcpBySession().get(sessionID)?.has(server.name) ?? false;
+                  if (used && !invoking && !dismissed)
+                    dismissKey(setDismissedMcpBySession, sessionID, server.name);
+                },
+                onManageServers: () => {
+                  if (disposed)
+                    return;
+                  ctx.keymap.dispatch("mcp.list");
+                },
+                onServerRetry: (server) => {
+                  if (disposed || server.status.status !== "failed" && server.status.status !== "disabled")
+                    return;
+                  const sessionID = input.sessionID;
                   const location = session()?.location;
-                  if (location)
-                    insertSkill(skill, location);
-                } else if (settings().preview === click) {
-                  openSkillPreview(skill, session()?.location ?? ctx.location ?? ctx.data.location.default());
+                  if (!location)
+                    return;
+                  let retrying = retryingMcpBySession.get(sessionID);
+                  if (!retrying) {
+                    retrying = new Set;
+                    retryingMcpBySession.set(sessionID, retrying);
+                  }
+                  if (retrying.has(server.name))
+                    return;
+                  retrying.add(server.name);
+                  ctx.client.mcp.connect({
+                    server: server.name,
+                    location: {
+                      directory: location.directory
+                    }
+                  }).catch((error) => {
+                    if (disposed)
+                      return;
+                    ctx.ui.toast.show({
+                      variant: "error",
+                      title: "MCP",
+                      message: `Failed to reconnect MCP server ${server.name}: ${error instanceof Error ? error.message : String(error)}`,
+                      duration: 5000
+                    });
+                  }).finally(() => {
+                    const active = retryingMcpBySession.get(sessionID);
+                    active?.delete(server.name);
+                    if (active && active.size === 0)
+                      retryingMcpBySession.delete(sessionID);
+                  });
+                },
+                theme: () => ctx.theme,
+                themeMode: () => ctx.themeMode
+              });
+            }
+          }), null);
+          _$insert5(_el$9, _$createComponent4(Show4, {
+            get when() {
+              return settings().switch === "on";
+            },
+            get children() {
+              return _$createComponent4(SkillsPanel, {
+                skills: () => panel().skills,
+                modelVisibleCount: () => panel().modelVisibleCount,
+                registeredCount: () => panel().registeredCount,
+                scope: () => settings().scope,
+                showState: () => settings().state === "on",
+                tokenMode: () => settings().token,
+                emptyMessage: () => panel().emptyMessage,
+                loadedIDs: () => loadedBySession().get(input.sessionID) ?? EMPTY_LOADED_SKILLS,
+                invokingIDs: () => invokingBySession().get(input.sessionID) ?? EMPTY_INVOKING_SKILLS,
+                dismissedIDs: () => dismissedSkillsBySession().get(input.sessionID) ?? EMPTY_DISMISSED_IDS,
+                theme: () => ctx.theme,
+                themeMode: () => ctx.themeMode,
+                collapsed: () => ui.collapsed,
+                onToggle: toggleCollapsed,
+                onSkillClick: (skill, button) => {
+                  const sessionID = input.sessionID;
+                  const loaded = loadedBySession().get(sessionID)?.has(skill.id) ?? false;
+                  const invoking = invokingBySession().get(sessionID)?.has(skill.id) ?? false;
+                  const dismissed = dismissedSkillsBySession().get(sessionID)?.has(skill.id) ?? false;
+                  if (loaded && !invoking && !dismissed)
+                    dismissKey(setDismissedSkillsBySession, sessionID, skill.id);
+                  const click = ["left-click", "middle-click", "right-click"][button];
+                  if (settings().mention === click) {
+                    const location = session()?.location;
+                    if (location)
+                      insertSkill(skill, location);
+                  } else if (settings().preview === click) {
+                    openSkillPreview(skill, session()?.location ?? ctx.location ?? ctx.data.location.default());
+                  }
                 }
-              }
-            });
-          }
-        });
+              });
+            }
+          }), null);
+          return _el$9;
+        })();
       }
     });
     return () => {

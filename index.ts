@@ -4,6 +4,6 @@
 // Plain object, not Plugin.define: importing @opencode/plugin here would load
 // @opencode/schema against the host binary's embedded effect (see AGENTS.md).
 export default {
-  id: "opencode-skills-tui",
+  id: "opencode-skills-mcp-tui",
   setup() {},
 }

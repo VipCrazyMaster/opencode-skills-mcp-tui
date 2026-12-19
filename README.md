@@ -1,107 +1,194 @@
-# 🧩 opencode-skills-tui
+# 🧩 opencode-skills-mcp-tui
 
 <p align="center">
   <a href="README.md">English</a> | <a href="README.zh-CN.md">简体中文</a>
 </p>
 
 <p align="center">
-  <a href="https://www.npmjs.com/package/opencode-skills-tui"><img src="https://img.shields.io/npm/v/opencode-skills-tui" alt="npm version"></a>
-  <a href="https://www.npmjs.com/package/opencode-skills-tui"><img src="https://img.shields.io/npm/dm/opencode-skills-tui" alt="npm downloads per month"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
+  <a href="https://github.com/VipCrazyMaster/opencode-skills-mcp-tui/stargazers"><img src="https://img.shields.io/github/stars/VipCrazyMaster/opencode-skills-mcp-tui?style=flat" alt="GitHub stars"></a>
 </p>
 
-Browse skills, track loaded state, preview SKILL.md, and insert skill attachments from the [OpenCode](https://opencode.ai) terminal sidebar.
+One sidebar for **Skills and MCP servers** in the [OpenCode](https://opencode.ai) terminal UI: see which skills are loaded or running, preview `SKILL.md`, estimate skill tokens, insert `@skill` attachments, watch MCP status and active calls, and reconnect MCP servers without leaving the session.
 
-![Skills panel demo](assets/demo.gif)
+> Built on [opencode-skills-tui](https://github.com/aihaipeng/opencode-skills-tui) by [aihaipeng](https://github.com/aihaipeng) (MIT). This fork adds the MCP sidebar, activity indicators, click-to-dismiss used stars, status-click reconnect, and a shortcut to OpenCode's native MCP dialog.
 
-## 📦 Install / update / remove
+![Skills sidebar demo](assets/demo.gif)
 
-Requires **OpenCode ≥ 2.0**. Terminal UI (TUI) only.
+## ✨ Features
+
+### Skills sidebar
+- Lists skills for the current session with loaded / invoking / hidden states.
+- **Blue star `✦`** marks a skill that was loaded (used) in the current stage; **clicking the skill row dismisses its star** for this session. Clicking also performs the configured preview or `@mention` action.
+- **Green braille spinner** animates rows whose skill tool call is currently running/streaming/pending; settled calls show the blue used star again.
+- Read-only `SKILL.md` preview rendered with themed Markdown, text selection/copy, and Ctrl+click HTTP(S) links.
+- Insert a native skill attachment (`@skill-id`) from the sidebar with a configurable mouse button.
+- Static token estimates: per-list-entry cost, load cost, or total cost.
+- Persisted settings dialog opened with `/skills-sidebar`; collapse per terminal, settings sync across TUI instances.
+
+### MCP sidebar
+- Shows every MCP server configured for the current session location and its live status.
+- **Active calls**: a server whose MCP tool call is running/streaming/pending shows the green braille spinner in place of its bullet.
+- **Used marker**: if a server was used in this session, its bullet becomes a **blue star `✦`**. **Click the MCP name/row to dismiss the star**; it returns to the normal white bullet.
+- **Status colors and labels**:
+
+  | Status | Bullet | Server name | Status label | Details |
+  | --- | --- | --- | --- | --- |
+  | `connected` | white `•` | white | `Connected` (muted) | Healthy, idle |
+  | `failed` | red | red | `Error` (red, underlined) | Connection failed; click the label to retry |
+  | `needs_auth` | yellow | yellow | `Sign in` (yellow) | Authentication required |
+  | `pending` | gray | white | `Connecting` (gray) | Connection handshake in progress |
+  | `disabled` | gray | white | `Disabled` (gray, underlined) | Disconnected / disabled; click the label to reconnect |
+
+- **Click-to-reconnect**: click the underlined `Error` or `Disabled` status label (left click only) to call the host MCP `connect` API. Repeated clicks while a connection is in progress are ignored; a failed reconnect shows an error toast and can be retried. The server's row click is reserved for dismissing the used star.
+- **Native MCP dialog shortcut**: click the **`⚙`** icon next to the `MCP` heading to open OpenCode's built-in **MCP servers** dialog (same as typing `/mcps`). It supports searching servers, viewing error details, and toggling each server with `Space` (**retry / connect / disconnect / sign in** depending on status).
+- The MCP section collapses when more than two servers are configured. The heading shows `(N active[, M errors])` while collapsed; errors count `failed` + `needs_auth`. Collapse state is stored separately (`mcpView`) from the Skills panel.
+- The plugin only calls public host APIs (`ctx.data`, `ctx.client.mcp.connect`, `ctx.keymap.dispatch("mcp.list")`). It does not edit MCP configuration or handle credentials itself.
+
+## 📦 Install
+
+Requires **OpenCode ≥ 2.0** and the terminal UI (TUI). Tested with OpenCode 2.6.3.
+
+### From GitHub (recommended)
+
+The compiled TUI bundle (`dist/tui.js`) is committed, so no build step is needed:
 
 ```bash
-opencode plugin add opencode-skills-tui
+opencode plugin add github:VipCrazyMaster/opencode-skills-mcp-tui
 ```
 
-- Update: `opencode plugin update opencode-skills-tui`
-- Remove: `opencode plugin remove opencode-skills-tui`
+Remove it with:
 
-On V1, see the [V1 guide](https://github.com/aihaipeng/opencode-skills-tui/blob/v0.4.4/README.md).
+```bash
+opencode plugin remove github:VipCrazyMaster/opencode-skills-mcp-tui
+```
 
-## ⚙️ Parameters
+### Local checkout
 
-Run `/skills-sidebar` to open the settings panel.
+```bash
+git clone https://github.com/VipCrazyMaster/opencode-skills-mcp-tui.git
+cd opencode-skills-mcp-tui
+bun install
+bun run compile   # only needed after editing src/
+```
 
-| Setting | Description | Available values |
+Then add the absolute `file://` URL to the `plugins` array in your OpenCode config (`opencode.json` / `opencode.jsonc`, or the TUI `cli.json` depending on your setup), for example:
+
+```json
+{
+  "plugins": ["file:///absolute/path/to/opencode-skills-mcp-tui"]
+}
+```
+
+Restart the TUI after installing or rebuilding.
+
+## ⚙️ Skill sidebar settings
+
+Run `/skills-sidebar` in the TUI to open the settings dialog.
+
+| Setting | Description | Values |
 | --- | --- | --- |
-| Show sidebar | Show or hide the panel | `on` / `off` |
-| Display scope | Choose which skills to show (see below) | `model-visible` / `registered` / `loaded-only` |
+| Show sidebar | Show or hide the whole sidebar | `on` / `off` |
+| Display scope | Which skills to list (see below) | `model-visible` / `registered` / `loaded-only` |
 | Token estimation | Show static token estimates | `list entry` / `load cost` / `total cost` / `off` |
-| Header counts | Show skill counts in the header | `on` / `off` |
-| Skill overview | Choose the mouse button for a read-only preview | `left-click` / `middle-click` / `right-click` / `off` |
-| Insert @mention | Choose the mouse button for inserting a native skill attachment into the prompt | `left-click` / `middle-click` / `right-click` / `off` |
+| Header counts | Show skill counts in the Skills heading | `on` / `off` |
+| Skill overview | Mouse button for the read-only preview | `left-click` / `middle-click` / `right-click` / `off` |
+| Insert @mention | Mouse button for inserting a native skill attachment | `left-click` / `middle-click` / `right-click` / `off` |
 
-- **Display scope:**
-  - `model-visible`: skills the model can discover and invoke automatically.
-  - `loaded-only`: only skills successfully loaded in the current stage, including hidden skills.
-  - `registered`: all skills registered for the host's current directory, including hidden skills.
+**Display scope**
+- `model-visible`: skills the model can discover and invoke automatically.
+- `loaded-only`: only skills successfully loaded in the current stage, including hidden ones.
+- `registered`: every skill registered for the host's current directory, including hidden ones.
 
-  **Hidden skills:** omitted from the model's available list by metadata or permission rules, **not offered for automatic discovery/invocation**, but can be explicitly loaded with `@skill-id`. Hidden does not mean loading is disabled.
+**Hidden skills** are omitted from the model's available list by metadata or permission rules. They are not offered for automatic discovery/invocation, but can still be explicitly loaded with `@skill-id`.
 
-  Every scope retains current-stage loaded IDs. Loaded and currently invoked skills, including hidden ones, are pinned to the top. Skills invoked during the current active assistant turn show a green status dot until the turn ends. Automatic invocation still follows the host's permission rules. Display scope does not change permissions, and hiding the panel does not disable skills.
-- **Sidebar colors:**
+Every scope keeps current-stage loaded IDs. Loaded and currently invoked skills (including hidden ones) are pinned to the top. Skills invoked during the active assistant turn show the green braille spinner until the turn ends. Automatic invocation still follows host permission rules; display scope and hiding the panel do not change permissions.
 
-  | Item | Color |
-  | --- | --- |
-  | Skills title and expand/collapse arrow | White in dark mode; black in light mode |
-  | Unloaded, model-visible skill names and bullets | White in dark mode; black in light mode |
-  | Skill dot while invoked in the active turn | Theme success color (green) |
-  | Loaded skill names and bullets, including hidden skills | White in dark mode; black in light mode |
-  | Unloaded hidden skills, header counts, and token estimates | Theme muted color |
+**Token estimation**
+- `list entry`: estimated tokens for a model-visible listing entry (ID, name, description) without the skill body; hidden entries cost `0`.
+- `load cost`: estimated additional tokens for one ordinary load, including the body and host-added information.
+- `total cost`: per-skill `list entry + load cost`.
 
-  Colors update when the active mode or theme changes. Unloaded model-visible skills do not use the theme's body text color, which can resemble the loaded highlight in themes such as `tokyonight light`.
-- **Token estimation:**
-  - `list entry`: estimated tokens for a model-visible listing entry (ID, name, description), without the skill body; hidden entries cost `0`.
-  - `load cost`: estimated additional tokens for one ordinary load, including the body and host-added information.
-  - `total cost`: per-skill `list entry + load cost`, regardless of whether the skill is currently loaded.
+These are static estimates, not live context usage, cumulative consumption, or billing; unavailable values show `-`.
 
-  These are static estimates, not live context usage, cumulative consumption or billing; unavailable values show `-`.
+**Settings persistence**: settings survive sessions and restarts and sync across local TUI instances. Collapse state is per terminal.
 
-Settings persist across sessions and restarts and sync across local TUI instances; collapse stays per-terminal.
+## 🎨 Colors
+
+### Skills
+| Item | Color |
+| --- | --- |
+| Skills title and expand/collapse arrow | white (dark mode) / black (light mode) |
+| Idle unloaded model-visible skill bullets and names | white / black |
+| Skill bullet while its tool call is running/streaming/pending | success green braille spinner |
+| Used skill bullet (`✦`) after a successful load | blue (`#60a5fa`) until dismissed or compaction resets it |
+| Loaded skill names, hidden included | white / black |
+| Unloaded hidden skills, header counts, token estimates | muted |
+
+### MCP
+| Item | Color |
+| --- | --- |
+| MCP title, expand/collapse arrow, connected server name | white / black |
+| Connected server idle bullet | white `•` (same as Skills idle bullets) |
+| Server bullet while its MCP tool call is running/streaming/pending | success green braille spinner |
+| Used server bullet (`✦`) after a settled call | blue (`#60a5fa`) until dismissed by clicking the row |
+| Failed server bullet, name, and `Error` label | theme error color (red) |
+| Auth-required server bullet, name, and `Sign in` label | theme warning color (yellow) |
+| Pending/disabled bullet, status text, header summary | muted |
+| `⚙` manage icon | muted |
+
+Colors follow the active mode/theme and update when the theme changes.
 
 ## 💡 Notes
 
-- **Unloaded after compaction:** OpenCode's context compaction (`/compact`) is [lossy](https://opencode.ai/v2/docs/compaction/) and does not guarantee continued adherence to skill instructions. Successful compaction resets load marks; a new successful load highlights the skill again. `loaded` counts distinct successfully loaded skills since session start or the latest successful compaction, not invocations. Unloaded does not mean all skill text is absent from context.
-- **Preview:** locally readable SKILL.md takes priority; otherwise the host's registered body is shown. Preview text may differ from model input. Colors follow the active theme, including changes while the preview is open; Markdown styling, text selection, and copying are preserved. Ctrl+click rendered HTTP(S) links to open them in your browser.
+- **After compaction**: OpenCode's context compaction (`/compact`) is lossy and does not guarantee continued adherence to skill instructions. A successful compaction resets skill load markers (and used stars); a new successful load highlights the skill again. `loaded` counts distinct successfully loaded skills since session start or the latest successful compaction, not invocation counts; it does not mean no skill text remains in context.
+- **Preview**: a locally readable `SKILL.md` takes priority; otherwise the host's registered body is shown. Rendered text may differ from model input. Ctrl+click rendered HTTP(S) links to open them in your browser.
+- **MCP reconnect**: the status label of a `failed` or `disabled` server is clickable. Reconnect uses OpenCode's MCP `connect` API, so its timeout and retry behavior follow your OpenCode configuration (for example `timeout.startup` on that server). `needs_auth` servers are not auto-authorized by this plugin; use `/mcps` or your provider flow. A `disabled` state can mean manually disconnected here or disabled by configuration; clicking it asks the host to connect.
+- **No data collection**: this plugin is local-only and has no telemetry, network requests, or bundled MCP/skill configuration. Everything displayed comes from the current OpenCode session's host data.
 
 ## 📁 Source structure
 
 ```text
-opencode-skills-tui/
+opencode-skills-mcp-tui/
 ├── src/
-│   ├── tui.tsx                 # Plugin setup, preview, and native skill attachments
-│   ├── skill-data.ts           # Skill visibility, load state, and token estimates
-│   ├── open-link.ts            # Ctrl+click link opening
+│   ├── tui.tsx                      # Plugin setup, slots, preview and attachment flows
+│   ├── skill-data.ts                # Skill visibility, load state and token estimates
+│   ├── mcp-data.ts                  # MCP server-name matching and tool-call extraction
+│   ├── open-link.ts                 # Ctrl+click link opening
 │   └── components/
-│       ├── skills-panel.tsx    # Sidebar panel
-│       └── skills-dialog.tsx   # Sidebar settings dialog
-├── scripts/                    # Build and package validation
-├── test/                       # Regression tests
-├── assets/                     # Demo media
-├── dist/                       # Generated TUI bundle
-├── index.ts                    # Required no-op server entry
-└── tui.tsx                     # Forwards to the compiled TUI bundle
+│       ├── skills-panel.tsx         # Skills sidebar section
+│       ├── skills-dialog.tsx        # Skills sidebar settings dialog
+│       ├── mcp-panel.tsx            # MCP sidebar section and status actions
+│       └── activity-spinner.tsx     # Shared idle / used / invoking indicator
+├── scripts/                         # Build and package validation
+├── test/                            # Regression tests (skills, MCP, runtime imports)
+├── assets/                          # Demo media
+├── dist/tui.js                      # Generated TUI bundle (committed)
+├── index.ts                         # Required no-op server entrypoint
+├── tui.tsx                          # Package entry forwarding to dist/tui.js
+├── README.md / README.zh-CN.md
+└── LICENSE (MIT)
 ```
 
-## 🛠️ Local development
+## 🛠️ Development
 
-In a local checkout, use [Bun](https://bun.sh):
+Use [Bun](https://bun.sh):
 
 ```bash
 bun install
-bun run compile
-bun run test
+bun run typecheck
+bun run test        # full regression suite
+bun run compile     # typecheck + build dist/tui.js
+bun run test:package # npm pack + installed-package smoke test
 ```
 
-Replace the npm entry with the checkout's absolute `file://` URL in the existing `plugins` array in `opencode.json(c)`. Rebuild and restart the TUI after code changes.
+- Source keeps `@opencode/*` imports type-only; the compiled bundle has no runtime `@opencode` imports (guarded by tests).
+- `dist/tui.js` is generated; commit it after running `bun run compile` when preparing a release.
+- CI runs typecheck and tests on Windows (`bun`), matching the original upstream setup.
 
-[OpenCode plugin docs](https://opencode.ai/v2/docs/plugins) · [MIT license](LICENSE)
+## 🙏 Credits & License
+
+- Forked from [aihaipeng/opencode-skills-tui](https://github.com/aihaipeng/opencode-skills-tui) (MIT). The skills sidebar design, preview dialog, and token-estimation logic originate there.
+- MCP sidebar, activity indicators, used-star dismissal, status-click reconnect, native MCP dialog shortcut, tests, and docs in this fork are maintained by [VipCrazyMaster](https://github.com/VipCrazyMaster).
+
+Licensed under the [MIT License](LICENSE).
