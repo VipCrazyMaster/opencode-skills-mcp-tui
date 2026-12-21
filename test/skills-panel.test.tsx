@@ -41,6 +41,12 @@ const makeContext = (overrides: {
   skillSync?: (location: any) => Promise<void>
   agentSync?: (location: any) => Promise<void>
   session?: (sessionID: string) => any
+  family?: (sessionID: string) => string[]
+  root?: (sessionID: string) => string
+  sessionSync?: (sessionID: string, options?: any) => Promise<void>
+  sessionInvalidate?: (sessionID: string) => void
+  messageSync?: (sessionID: string) => Promise<void>
+  messageInvalidate?: (sessionID: string) => void
   agents?: (location: any) => any[] | undefined
   mcpServers?: (location?: any) => unknown[]
   messageList?: (input: any) => Promise<any>
@@ -117,7 +123,15 @@ const makeContext = (overrides: {
     data: {
       session: {
         get: (sessionID: string) => overrides.session ? overrides.session(sessionID) : { agent: "build", location: context.location },
-        message: { list: (sessionID: string) => overrides.messages?.(sessionID) ?? [] },
+        root: (sessionID: string) => overrides.root ? overrides.root(sessionID) : sessionID,
+        family: (sessionID: string) => overrides.family ? overrides.family(sessionID) : [],
+        sync: async (sessionID: string, options?: any) => { await overrides.sessionSync?.(sessionID, options) },
+        invalidate: (sessionID: string) => { overrides.sessionInvalidate?.(sessionID) },
+        message: {
+          list: (sessionID: string) => overrides.messages?.(sessionID) ?? [],
+          sync: async (sessionID: string) => { await overrides.messageSync?.(sessionID) },
+          invalidate: (sessionID: string) => { overrides.messageInvalidate?.(sessionID) },
+        },
       },
       location: {
         default: () => ({ directory: process.cwd() }),
@@ -4112,4 +4126,377 @@ test("compaction clears dismissed markers so reloaded skill and MCP stars return
     expect(dotText("skills-panel.alpha")).toBe(USED_GLYPH)
     expect(dotText("mcp-panel.pycharm")).toBe(USED_GLYPH)
   })
+})
+
+test("parent MCP sidebar aggregates subagent invoking and used calls and syncs the child once", async () => {
+  const [rev, setRev] = createSignal(0)
+  const histories: Record<string, any[]> = {
+    "child-1": [
+      {
+        type: "assistant",
+        content: [
+          { type: "tool", name: "ide_index_ide_find_symbol", state: { status: "completed" } },
+          { type: "tool", name: "pycharm_get_python_environment", state: { status: "running" } },
+        ],
+      },
+    ],
+  }
+  const parentMessages = [
+    {
+      type: "assistant",
+      content: [{ type: "tool", name: "subagent", state: { status: "running", metadata: { sessionID: "child-1" } } }],
+    },
+  ]
+  const servers = [
+    { name: "ide_index", status: { status: "connected" } },
+    { name: "pycharm", status: { status: "connected" } },
+    { name: "tts", status: { status: "connected" } },
+  ]
+  const invalidated: string[] = []
+  const synced: string[] = []
+  const historyRequests: string[] = []
+  const context = makeContext({
+    mcpServers: () => { rev(); return [...servers] },
+    messages: (sessionID) => {
+      rev()
+      return sessionID === "session-1" ? parentMessages : histories[sessionID] ?? []
+    },
+    messageInvalidate: (sessionID) => { invalidated.push(sessionID) },
+    messageSync: async (sessionID) => { synced.push(sessionID) },
+    messageList: async (input) => {
+      historyRequests.push(input.sessionID)
+      return { data: [...(histories[input.sessionID] ?? [])].reverse(), cursor: {} }
+    },
+  })
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) =>
+      frame.includes(`${USED_GLYPH} ide_index`) &&
+      SPINNER_FRAMES.some((char) => frame.includes(`${char} pycharm`)))
+    expect(view.captureCharFrame()).toContain("• tts")
+    expect(invalidated).toEqual(["child-1"])
+    expect(synced).toEqual(["child-1"])
+    expect(historyRequests.filter((id) => id === "child-1")).toEqual(["child-1"])
+
+    histories["child-1"] = [
+      {
+        type: "assistant",
+        content: [
+          { type: "tool", name: "ide_index_ide_find_symbol", state: { status: "completed" } },
+          { type: "tool", name: "pycharm_get_python_environment", state: { status: "completed" } },
+        ],
+      },
+    ]
+    setRev(1)
+    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} pycharm`))
+    const frame = view.captureCharFrame()
+    expect(frame).toContain(`${USED_GLYPH} ide_index`)
+    expect(frame).toContain(`${USED_GLYPH} pycharm`)
+    expect(frame).toContain("• tts")
+    expect(SPINNER_FRAMES.some((char) => frame.includes(char))).toBe(false)
+    // Reactive updates must not restart the invalidate/sync loop.
+    expect(invalidated).toEqual(["child-1"])
+    expect(synced).toEqual(["child-1"])
+    expect(historyRequests.filter((id) => id === "child-1")).toEqual(["child-1"])
+  }, { width: 60, height: 16 })
+})
+
+test("a newly settled child MCP call clears the parent's dismissed star while parent calls stay intact", async () => {
+  const [rev, setRev] = createSignal(0)
+  const histories: Record<string, any[]> = {
+    "session-1": [
+      {
+        type: "assistant",
+        content: [
+          { type: "tool", name: "tts_speak", state: { status: "completed" } },
+          { type: "tool", name: "websearch_web_search_exa", state: { status: "running" } },
+          { type: "tool", name: "subagent", state: { status: "running", metadata: { sessionID: "child-1" } } },
+        ],
+      },
+    ],
+    "child-1": [
+      {
+        type: "assistant",
+        content: [{ type: "tool", name: "ide_index_ide_find_symbol", state: { status: "completed" } }],
+      },
+    ],
+  }
+  const servers = [
+    { name: "ide_index", status: { status: "connected" } },
+    { name: "tts", status: { status: "connected" } },
+    { name: "websearch", status: { status: "connected" } },
+  ]
+  const context = makeContext({
+    mcpServers: () => { rev(); return [...servers] },
+    messages: (sessionID) => { rev(); return histories[sessionID] ?? [] },
+  })
+  const green = RGBA.fromHex("#22c55e")
+  context.theme.text.feedback.success.base = green
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) =>
+      frame.includes(`${USED_GLYPH} ide_index`) &&
+      frame.includes(`${USED_GLYPH} tts`) &&
+      SPINNER_FRAMES.some((char) => frame.includes(`${char} websearch`)))
+    const row = view.renderer.root.findDescendantById("mcp-panel.ide_index")!
+    await view.mockMouse.click(row.x + 2, row.y, 0)
+    await view.waitForFrame((frame) => frame.includes("• ide_index"))
+    expect(view.captureCharFrame()).toContain(`${USED_GLYPH} tts`)
+
+    histories["child-1"] = [
+      ...histories["child-1"],
+      {
+        type: "assistant",
+        content: [{ type: "tool", name: "ide_index_ide_file_structure", state: { status: "completed" } }],
+      },
+    ]
+    setRev(1)
+    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} ide_index`))
+    const frame = view.captureCharFrame()
+    expect(frame).toContain(`${USED_GLYPH} tts`)
+    expect(SPINNER_FRAMES.some((char) => frame.includes(`${char} websearch`))).toBe(true)
+  }, { width: 60, height: 16 })
+})
+
+test("nested subagent calls aggregate through message text fallback and skip ancestors and siblings", async () => {
+  const servers = [
+    { name: "tts", status: { status: "connected" } },
+    { name: "pycharm", status: { status: "connected" } },
+    { name: "ide_index", status: { status: "connected" } },
+    { name: "websearch", status: { status: "connected" } },
+  ]
+  const histories: Record<string, any[]> = {
+    parent: [
+      { type: "assistant", content: [{ type: "tool", name: "tts_speak", state: { status: "completed" } }] },
+      {
+        type: "assistant",
+        content: [{ type: "tool", name: "subagent", state: { status: "running", metadata: { sessionID: "child" } } }],
+      },
+    ],
+    child: [
+      { type: "assistant", content: [{ type: "tool", name: "pycharm_get_python_environment", state: { status: "completed" } }] },
+      {
+        type: "assistant",
+        content: [{
+          type: "tool",
+          name: "subagent",
+          state: {
+            status: "completed",
+            metadata: {},
+            content: [{ type: "text", text: "finished (sessionID: ses_grand)" }],
+          },
+        }],
+      },
+    ],
+    ses_grand: [
+      { type: "assistant", content: [{ type: "tool", name: "ide_index_ide_find_symbol", state: { status: "completed" } }] },
+    ],
+    sibling: [
+      { type: "assistant", content: [{ type: "tool", name: "websearch_web_search_exa", state: { status: "completed" } }] },
+    ],
+  }
+  const parentIDs: Record<string, string | undefined> = {
+    parent: undefined,
+    child: "parent",
+    ses_grand: "child",
+    sibling: "parent",
+  }
+  const family = ["parent", "child", "ses_grand", "sibling"]
+  const invalidated: string[] = []
+  const synced: string[] = []
+  const context = makeContext({
+    mcpServers: () => [...servers],
+    messages: (sessionID) => histories[sessionID] ?? [],
+    session: (sessionID) => ({
+      agent: "build",
+      location: context.location,
+      parentID: parentIDs[sessionID],
+    }),
+    root: () => "parent",
+    family: () => family,
+    messageInvalidate: (sessionID) => { invalidated.push(sessionID) },
+    messageSync: async (sessionID) => { synced.push(sessionID) },
+  })
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) =>
+      frame.includes(`${USED_GLYPH} tts`) &&
+      frame.includes(`${USED_GLYPH} pycharm`) &&
+      frame.includes(`${USED_GLYPH} ide_index`) &&
+      frame.includes(`${USED_GLYPH} websearch`))
+    expect([...new Set(invalidated)].sort()).toEqual(["child", "ses_grand", "sibling"])
+    expect([...new Set(synced)].sort()).toEqual(["child", "ses_grand", "sibling"])
+  }, { width: 60, height: 16, sessionID: "parent" })
+
+  const childContext = makeContext({
+    mcpServers: () => [...servers],
+    messages: (sessionID) => histories[sessionID] ?? [],
+    session: (sessionID) => ({
+      agent: "build",
+      location: childContext.location,
+      parentID: parentIDs[sessionID],
+    }),
+    root: () => "parent",
+    family: () => family,
+  })
+  await withPanel(childContext, async (view) => {
+    await view.waitForFrame((frame) =>
+      frame.includes(`${USED_GLYPH} pycharm`) &&
+      frame.includes(`${USED_GLYPH} ide_index`) &&
+      frame.includes("• tts") &&
+      frame.includes("• websearch"))
+    const frame = view.captureCharFrame()
+    expect(frame).not.toContain(`${USED_GLYPH} tts`)
+    expect(frame).not.toContain(`${USED_GLYPH} websearch`)
+  }, { width: 60, height: 16, sessionID: "child" })
+
+  const grandContext = makeContext({
+    mcpServers: () => [...servers],
+    messages: (sessionID) => histories[sessionID] ?? [],
+    session: (sessionID) => ({
+      agent: "build",
+      location: grandContext.location,
+      parentID: parentIDs[sessionID],
+    }),
+    root: () => "parent",
+    family: () => family,
+  })
+  await withPanel(grandContext, async (view) => {
+    await view.waitForFrame((frame) =>
+      frame.includes(`${USED_GLYPH} ide_index`) &&
+      frame.includes("• tts") &&
+      frame.includes("• pycharm") &&
+      frame.includes("• websearch"))
+    expect(view.captureCharFrame()).not.toContain(`${USED_GLYPH} pycharm`)
+  }, { width: 60, height: 16, sessionID: "ses_grand" })
+})
+
+test("deleting a child session removes its contribution from the parent aggregation", async () => {
+  const events = new Map<string, (event: any) => void>()
+  const histories: Record<string, any[]> = {
+    "session-1": [
+      {
+        type: "assistant",
+        content: [
+          { type: "tool", name: "tts_speak", state: { status: "completed" } },
+          { type: "tool", name: "subagent", state: { status: "running", metadata: { sessionID: "child-1" } } },
+        ],
+      },
+    ],
+    "child-1": [
+      { type: "assistant", content: [{ type: "tool", name: "ide_index_ide_find_symbol", state: { status: "completed" } }] },
+    ],
+  }
+  const servers = [
+    { name: "tts", status: { status: "connected" } },
+    { name: "ide_index", status: { status: "connected" } },
+  ]
+  const synced: string[] = []
+  const context = makeContext({
+    mcpServers: () => [...servers],
+    messages: (sessionID) => histories[sessionID] ?? [],
+    messageSync: async (sessionID) => { synced.push(sessionID) },
+    on: (name, callback) => { events.set(name, callback); return () => events.delete(name) },
+  })
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} ide_index`) && frame.includes(`${USED_GLYPH} tts`))
+    events.get("session.deleted")!({ data: { sessionID: "child-1" } })
+    await view.waitForFrame((frame) => frame.includes("• ide_index") && frame.includes(`${USED_GLYPH} tts`))
+    expect(view.captureCharFrame()).not.toContain(`${USED_GLYPH} ide_index`)
+    // Stale child history must not be re-synced or re-aggregated after deletion.
+    expect(synced).toEqual(["child-1"])
+  }, { width: 60, height: 16 })
+})
+
+test("session.created with parentID discovers and syncs a child even before a parent subagent part exists", async () => {
+  const events = new Map<string, (event: any) => void>()
+  const histories: Record<string, any[]> = {
+    "session-1": [],
+    "child-new": [
+      { type: "assistant", content: [{ type: "tool", name: "ide_index_ide_find_symbol", state: { status: "completed" } }] },
+    ],
+  }
+  const servers = [{ name: "ide_index", status: { status: "connected" } }]
+  const invalidated: string[] = []
+  const synced: string[] = []
+  const context = makeContext({
+    mcpServers: () => servers,
+    messages: (sessionID) => histories[sessionID] ?? [],
+    messageInvalidate: (sessionID) => { invalidated.push(sessionID) },
+    messageSync: async (sessionID) => { synced.push(sessionID) },
+    on: (name, callback) => { events.set(name, callback); return () => events.delete(name) },
+  })
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes("• ide_index"))
+    events.get("session.created")!({ data: { sessionID: "child-new", parentID: "session-1" } })
+    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} ide_index`))
+    expect(invalidated).toEqual(["child-new"])
+    expect(synced).toEqual(["child-new"])
+  }, { width: 60, height: 12 })
+})
+
+test("parent MCP sidebar aggregates subagent Code Mode execute toolCalls into invoking and used states", async () => {
+  const [rev, setRev] = createSignal(0)
+  const histories: Record<string, any[]> = {
+    "session-1": [
+      {
+        type: "assistant",
+        content: [{ type: "tool", name: "subagent", state: { status: "running", metadata: { sessionID: "child-1" } } }],
+      },
+    ],
+    "child-1": [
+      {
+        type: "assistant",
+        content: [{
+          type: "tool",
+          name: "execute",
+          state: {
+            status: "running",
+            metadata: {
+              toolCalls: [
+                { tool: "design_review.sketch_review", status: "running", input: { draft: 1 } },
+                { tool: "search.query", status: "running", input: {} },
+              ],
+            },
+          },
+        }],
+      },
+    ],
+  }
+  const servers = [
+    { name: "design_review", status: { status: "connected" } },
+    { name: "tts", status: { status: "connected" } },
+  ]
+  const context = makeContext({
+    mcpServers: () => { rev(); return [...servers] },
+    messages: (sessionID) => { rev(); return histories[sessionID] ?? [] },
+  })
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) =>
+      SPINNER_FRAMES.some((char) => frame.includes(`${char} design_review`)) &&
+      frame.includes("• tts"))
+    expect(SPINNER_FRAMES.some((char) => view.captureCharFrame().includes(`${char} search`))).toBe(false)
+
+    histories["child-1"] = [
+      {
+        type: "assistant",
+        content: [{
+          type: "tool",
+          name: "execute",
+          state: {
+            status: "completed",
+            metadata: {
+              toolCalls: [
+                { tool: "design_review.sketch_review", status: "completed", input: { draft: 1 } },
+                { tool: "search.query", status: "completed", input: {} },
+              ],
+            },
+          },
+        }],
+      },
+    ]
+    setRev(1)
+    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} design_review`))
+    const frame = view.captureCharFrame()
+    expect(frame).toContain(`${USED_GLYPH} design_review`)
+    expect(frame).toContain("• tts")
+    expect(SPINNER_FRAMES.some((char) => frame.includes(char))).toBe(false)
+  }, { width: 60, height: 16 })
 })
