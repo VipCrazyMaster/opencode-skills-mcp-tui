@@ -14,7 +14,12 @@ import { McpPanel } from "./components/mcp-panel"
 import { SkillsDialog } from "./components/skills-dialog"
 import type { SkillsSiderSettings } from "./components/skills-dialog"
 import { openUrl, resolveLinkToOpen } from "./open-link"
-import { extractInvokingMcpServers, extractUsedMcpCallCounts } from "./mcp-data"
+import {
+  aggregateMcpCallCounts,
+  extractInvokingMcpCallCounts,
+  extractSubagentSessionIDs,
+  extractUsedMcpCallCounts,
+} from "./mcp-data"
 import {
   backfillLoadedSkills,
   extractInvokingSkillIDs,
@@ -32,6 +37,9 @@ const EMPTY_LOADED_SKILLS = new Set<string>()
 const EMPTY_INVOKING_SKILLS = new Set<string>()
 const EMPTY_MCP_SERVERS: ReadonlySet<string> = new Set()
 const EMPTY_DISMISSED_IDS: ReadonlySet<string> = new Set()
+const DESCENDANT_HISTORY_PAGE_SIZE = 200
+const DESCENDANT_HISTORY_MAX_PAGES = 5
+const MAX_DESCENDANT_SESSIONS = 200
 
 // shortcut: runtime imports of @opencode/plugin/tui or @opencode/client/solid load
 // @opencode/schema against the host binary's embedded effect, which broke on the
@@ -254,6 +262,15 @@ export default definePlugin({
     const [dismissedMcpBySession, setDismissedMcpBySession] = createSignal(new Map<string, Set<string>>())
     const mcpUsedCountsBySession = new Map<string, Map<string, number>>()
     const retryingMcpBySession = new Map<string, Set<string>>()
+    const knownParentBySession = new Map<string, string>()
+    const descendantHistoryBySession = new Map<string, readonly unknown[]>()
+    const descendantHistoryPending = new Map<string, AbortController>()
+    const descendantSyncRequested = new Set<string>()
+    const descendantHistoryRequested = new Set<string>()
+    const [descendantRevision, setDescendantRevision] = createSignal(0)
+    const bumpDescendantRevision = () => {
+      if (!disposed) setDescendantRevision((revision) => revision + 1)
+    }
     const [fileSamples, setFileSamples] = createSignal(new Map<string, readonly string[] | undefined>())
     const sampling = new Map<string, AbortController>()
     const backfilled = new Set<string>()
@@ -454,6 +471,205 @@ export default definePlugin({
         })
     }
 
+    const storedSessionMessages = (sessionID: string): readonly unknown[] => {
+      try {
+        const list = ctx.data.session?.message?.list
+        if (typeof list !== "function") return []
+        return list(sessionID) ?? []
+      } catch {
+        return []
+      }
+    }
+
+    const mergeSessionHistory = (
+      fetched: readonly unknown[] | undefined,
+      stored: readonly unknown[],
+    ): readonly unknown[] => {
+      if (!fetched || fetched.length === 0) return stored
+      if (stored.length === 0) return fetched
+      const storedIDs = new Set<string>()
+      for (const message of stored) {
+        const id = (message as { id?: unknown })?.id
+        if (typeof id === "string" && id) storedIDs.add(id)
+      }
+      // Without IDs there is no safe way to tell an older page from a duplicate.
+      if (storedIDs.size === 0) return stored
+      let firstOverlap = -1
+      for (let index = 0; index < fetched.length; index++) {
+        const id = (fetched[index] as { id?: unknown })?.id
+        if (typeof id === "string" && storedIDs.has(id)) {
+          firstOverlap = index
+          break
+        }
+      }
+      const olderSource = firstOverlap >= 0 ? fetched.slice(0, firstOverlap) : fetched
+      const older = olderSource.filter((message) => {
+        const id = (message as { id?: unknown })?.id
+        return typeof id === "string" && id.length > 0 && !storedIDs.has(id)
+      })
+      return older.length === 0 ? stored : [...older, ...stored]
+    }
+
+    const requestDescendantHistory = (sessionID: string) => {
+      const controller = new AbortController()
+      descendantHistoryPending.set(sessionID, controller)
+      void (async () => {
+        let collectedAny = false
+        try {
+          const collected: unknown[] = []
+          let cursor: string | undefined
+          let pages = 0
+          while (
+            pages < DESCENDANT_HISTORY_MAX_PAGES &&
+            !controller.signal.aborted && !disposed && !deletedSessions.has(sessionID)
+          ) {
+            const list = ctx.client?.message?.list
+            if (typeof list !== "function") break
+            const response = await list({
+              sessionID,
+              limit: DESCENDANT_HISTORY_PAGE_SIZE,
+              ...(cursor ? { cursor } : { order: "desc" as const }),
+            })
+            if (controller.signal.aborted || disposed || deletedSessions.has(sessionID)) return
+            const data: readonly unknown[] = Array.isArray(response?.data) ? response.data : []
+            let cut = data.length
+            for (let index = 0; index < data.length; index++) {
+              const entry = data[index] as { type?: unknown; status?: unknown }
+              if (entry?.type === "compaction" && entry?.status === "completed") {
+                cut = index
+                break
+              }
+            }
+            for (let index = 0; index < cut; index++) collected.push(data[index])
+            pages++
+            const hitCompaction = cut < data.length
+            const next = response?.cursor?.next
+            if (hitCompaction || typeof next !== "string" || !next) break
+            cursor = next
+          }
+          if (controller.signal.aborted || disposed || deletedSessions.has(sessionID)) return
+          if (collected.length > 0) {
+            descendantHistoryBySession.set(sessionID, collected.slice().reverse())
+            collectedAny = true
+          }
+        } catch {
+          // History unavailable: the reactive message store still drives the sidebar.
+        } finally {
+          if (descendantHistoryPending.get(sessionID) === controller) descendantHistoryPending.delete(sessionID)
+          if (collectedAny && !disposed) bumpDescendantRevision()
+        }
+      })()
+    }
+
+    const ensureDescendantSession = (sessionID: string) => {
+      if (disposed || deletedSessions.has(sessionID)) return
+      if (!descendantSyncRequested.has(sessionID)) {
+        descendantSyncRequested.add(sessionID)
+        try {
+          const message = ctx.data.session?.message
+          if (message && typeof message.invalidate === "function") message.invalidate(sessionID)
+          if (message && typeof message.sync === "function") {
+            const pending = message.sync(sessionID)
+            if (pending && typeof pending.catch === "function") {
+              void pending.catch(() => {
+                // Keep the request marker so reactive updates cannot start a sync loop.
+              })
+            }
+          }
+        } catch {
+          // Message sync unavailable: live scans remain best effort.
+        }
+      }
+      if (!descendantHistoryRequested.has(sessionID)) {
+        descendantHistoryRequested.add(sessionID)
+        requestDescendantHistory(sessionID)
+      }
+    }
+
+    const sessionInfo = (sessionID: string): { parentID?: unknown } | undefined => {
+      try {
+        return ctx.data.session?.get?.(sessionID)
+      } catch {
+        return undefined
+      }
+    }
+
+    const knownParentID = (sessionID: string): string | undefined => {
+      const known = knownParentBySession.get(sessionID)
+      if (typeof known === "string" && known.length > 0) return known
+      const parentID = sessionInfo(sessionID)?.parentID
+      return typeof parentID === "string" && parentID.length > 0 ? parentID : undefined
+    }
+
+    const isStrictDescendant = (candidate: string, ancestor: string): boolean => {
+      if (candidate === ancestor) return false
+      const seen = new Set<string>([candidate])
+      let current = knownParentID(candidate)
+      while (current) {
+        if (deletedSessions.has(current)) return false
+        if (current === ancestor) return true
+        if (seen.has(current)) return false
+        seen.add(current)
+        current = knownParentID(current)
+      }
+      try {
+        const root = ctx.data.session?.root?.(candidate)
+        return typeof root === "string" && root === ancestor && !deletedSessions.has(candidate)
+      } catch {
+        return false
+      }
+    }
+
+    const directDescendantIDs = (sessionID: string, messages: readonly unknown[]): Set<string> => {
+      const children = new Set<string>()
+      const add = (value: unknown) => {
+        if (typeof value !== "string" || !value || value === sessionID || deletedSessions.has(value)) return
+        children.add(value)
+      }
+      for (const id of extractSubagentSessionIDs(messages)) add(id)
+      for (const [child, parent] of knownParentBySession) {
+        if (parent === sessionID) add(child)
+      }
+      let family: readonly string[] = []
+      try {
+        const fn = ctx.data.session?.family
+        if (typeof fn === "function") {
+          const result = fn(sessionID)
+          if (Array.isArray(result)) family = result
+        }
+      } catch {
+        family = []
+      }
+      for (const candidate of family) {
+        if (typeof candidate !== "string" || candidate === sessionID || deletedSessions.has(candidate)) continue
+        if (isStrictDescendant(candidate, sessionID)) add(candidate)
+      }
+      return children
+    }
+
+    const descendantMessages = (sessionID: string): readonly unknown[] =>
+      mergeSessionHistory(descendantHistoryBySession.get(sessionID), storedSessionMessages(sessionID))
+
+    // Aggregate only strict descendants so a child view never inherits its
+    // ancestor or sibling sessions' activity.
+    const collectDescendantIDs = (rootID: string, rootMessages: readonly unknown[]): string[] => {
+      const result: string[] = []
+      const seen = new Set<string>([rootID])
+      const queue: Array<{ id: string; messages: readonly unknown[] }> = [{ id: rootID, messages: rootMessages }]
+      while (queue.length > 0 && result.length < MAX_DESCENDANT_SESSIONS) {
+        const current = queue.shift()!
+        for (const childID of directDescendantIDs(current.id, current.messages)) {
+          if (seen.has(childID)) continue
+          seen.add(childID)
+          result.push(childID)
+          if (!knownParentID(childID)) knownParentBySession.set(childID, current.id)
+          if (result.length >= MAX_DESCENDANT_SESSIONS) break
+          queue.push({ id: childID, messages: descendantMessages(childID) })
+        }
+      }
+      return result
+    }
+
     const toggleCollapsed = () => {
       mutateUI((draft) => {
         draft.collapsed = !draft.collapsed
@@ -556,12 +772,50 @@ export default definePlugin({
     // OpenCode 2.0.16 does not emit durable skill activations for skill-tool
     // loads (session event logs stay empty), so loads are detected from
     // message data.
+    // Subagent sessions created under a parent are discovered even before the
+    // parent message part exposes their session ID.
+    const unregisterSessionCreated = ctx.data.on("session.created", (event) => {
+      const sessionID = event?.data?.sessionID
+      const parentID = event?.data?.parentID
+      if (typeof sessionID !== "string" || !sessionID) return
+      if (typeof parentID === "string" && parentID) {
+        knownParentBySession.set(sessionID, parentID)
+      } else {
+        const known = sessionInfo(sessionID)?.parentID
+        if (typeof known === "string" && known) knownParentBySession.set(sessionID, known)
+      }
+      bumpDescendantRevision()
+    })
+
+    // Live tool events update the child's own message store; bumping the
+    // revision also recalculates when a store projection is unavailable.
+    const unregisterDescendantEvents = ([
+      "session.tool.input.started",
+      "session.tool.input.ended",
+      "session.tool.called",
+      "session.tool.progress",
+      "session.tool.success",
+      "session.tool.failed",
+      "session.execution.succeeded",
+      "session.execution.failed",
+      "session.execution.interrupted",
+    ] as const).map((type) => ctx.data.on(type, () => {
+      bumpDescendantRevision()
+    }))
+
     const unregisterSessionDeleted = ctx.data.on("session.deleted", (event) => {
       const sessionID = event.data.sessionID
       deletedSessions.add(sessionID)
+      knownParentBySession.delete(sessionID)
+      descendantHistoryPending.get(sessionID)?.abort()
+      descendantHistoryPending.delete(sessionID)
+      descendantHistoryBySession.delete(sessionID)
+      descendantSyncRequested.delete(sessionID)
+      descendantHistoryRequested.delete(sessionID)
       resetLoaded(sessionID)
       resetInvoking(sessionID)
       compactionBySession.delete(sessionID)
+      bumpDescendantRevision()
     })
 
     const unregisterCompactionEnded = ctx.data.on("session.compaction.ended", (event) => {
@@ -572,6 +826,7 @@ export default definePlugin({
       if (state.compactionID) applyLoads(sessionID, state)
       else resetLoaded(sessionID)
       ensureBackfill(sessionID)
+      bumpDescendantRevision()
     })
 
     const skillsView = (sessionID: string | undefined, mode: SkillDisplayMode, loaded: ReadonlySet<string>) => {
@@ -724,16 +979,33 @@ export default definePlugin({
         // input and the message window instead of relying on claim re-renders.
         createEffect(() => {
           const messages = ctx.data.session.message.list(input.sessionID)
-          // Track the reactive MCP server catalog so renamed/added servers re-match tool names.
+          // Track async descendant discovery/backfill and reactive server catalog.
+          descendantRevision()
           const serverNames = mcpServers().map((server) => server.name)
           const invokingSkills = extractInvokingSkillIDs(messages)
           applyLoads(input.sessionID, extractSkillLoadState(messages))
           applyInvoking(input.sessionID, invokingSkills)
           undismissKeys(setDismissedSkillsBySession, input.sessionID, invokingSkills)
-          const invokingMcp = extractInvokingMcpServers(messages, serverNames)
+
+          // Aggregate each session's MCP counts independently: never concatenate
+          // parent and child message arrays across a compaction boundary.
+          const descendantIDs = collectDescendantIDs(input.sessionID, messages)
+          for (const descendantID of descendantIDs) ensureDescendantSession(descendantID)
+          const invokingCountsBySession: Map<string, number>[] = [
+            extractInvokingMcpCallCounts(messages, serverNames),
+          ]
+          const usedCountsBySession: Map<string, number>[] = [
+            extractUsedMcpCallCounts(messages, serverNames),
+          ]
+          for (const descendantID of descendantIDs) {
+            const childMessages = descendantMessages(descendantID)
+            invokingCountsBySession.push(extractInvokingMcpCallCounts(childMessages, serverNames))
+            usedCountsBySession.push(extractUsedMcpCallCounts(childMessages, serverNames))
+          }
+          const invokingMcp = new Set(aggregateMcpCallCounts(invokingCountsBySession).keys())
           applyInvokingMcp(input.sessionID, invokingMcp)
           undismissKeys(setDismissedMcpBySession, input.sessionID, invokingMcp)
-          const usedCounts = extractUsedMcpCallCounts(messages, serverNames)
+          const usedCounts = aggregateMcpCallCounts(usedCountsBySession)
           applyUsedMcp(input.sessionID, new Set(usedCounts.keys()))
           const previousCounts = mcpUsedCountsBySession.get(input.sessionID)
           const newlySettled: string[] = []
@@ -841,11 +1113,15 @@ export default definePlugin({
       backfilling.clear()
       for (const controller of sampling.values()) controller.abort()
       sampling.clear()
+      for (const controller of descendantHistoryPending.values()) controller.abort()
+      descendantHistoryPending.clear()
 
       unregisterSlot()
       unregisterSkillUpdated()
       unregisterProjectUpdated()
       unregisterSkillActivated()
+      unregisterSessionCreated()
+      for (const unregister of unregisterDescendantEvents) unregister()
       unregisterSessionDeleted()
       unregisterCompactionEnded()
     }

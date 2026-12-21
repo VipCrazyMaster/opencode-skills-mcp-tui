@@ -1143,6 +1143,7 @@ function openUrl(url) {
 // src/mcp-data.ts
 var ACTIVE_TOOL_STATUSES = new Set(["running", "streaming", "pending"]);
 var SETTLED_TOOL_STATUSES = new Set(["completed", "error", "failed"]);
+var CODE_MODE_TOOL_NAME = "execute";
 function mcpToolServerName(name, serverNames = []) {
   if (typeof name !== "string" || name.length === 0)
     return;
@@ -1160,6 +1161,42 @@ function mcpToolServerName(name, serverNames = []) {
   }
   return matched;
 }
+function codeModeMcpServerName(tool, serverNames) {
+  if (typeof tool !== "string" || tool.length === 0)
+    return;
+  let matched;
+  for (const server of serverNames) {
+    if (!server || !tool.startsWith(`${server}.`) || tool.length === server.length + 1)
+      continue;
+    if (matched === undefined || server.length > matched.length)
+      matched = server;
+  }
+  return matched;
+}
+function collectCodeModeMcpServers(metadata, parentStatus, active, serverNames, servers) {
+  if (!metadata || typeof metadata !== "object")
+    return;
+  const toolCalls = metadata.toolCalls;
+  if (!Array.isArray(toolCalls))
+    return;
+  for (const entry of toolCalls) {
+    if (!entry || typeof entry !== "object")
+      continue;
+    const call = entry;
+    const server = codeModeMcpServerName(call.tool, serverNames);
+    if (!server)
+      continue;
+    const status = typeof call.status === "string" && call.status.length > 0 ? call.status : parentStatus;
+    if (!status)
+      continue;
+    const matches2 = active ? ACTIVE_TOOL_STATUSES.has(status) : SETTLED_TOOL_STATUSES.has(status);
+    if (!matches2)
+      continue;
+    servers.set(server, (servers.get(server) ?? 0) + 1);
+  }
+}
+var SUBAGENT_TOOL_NAMES = new Set(["subagent", "task"]);
+var SUBAGENT_SESSION_ID_TEXT = /\bsessionID\s*[:=]\s*["']?(ses_[A-Za-z0-9_-]+)/g;
 function collectMcpServers(messages, active, serverNames) {
   const servers = new Map;
   const names = [...new Set(serverNames.filter((name) => typeof name === "string" && name.length > 0))].sort((a, b) => b.length - a.length);
@@ -1176,6 +1213,10 @@ function collectMcpServers(messages, active, serverNames) {
       if (part?.type !== "tool" || !part.state)
         continue;
       const status = typeof part.state.status === "string" ? part.state.status : undefined;
+      if (part.name === CODE_MODE_TOOL_NAME) {
+        collectCodeModeMcpServers(part.state.metadata, status, active, names, servers);
+        continue;
+      }
       if (!status)
         continue;
       const matches2 = active ? ACTIVE_TOOL_STATUSES.has(status) : SETTLED_TOOL_STATUSES.has(status);
@@ -1188,11 +1229,61 @@ function collectMcpServers(messages, active, serverNames) {
   }
   return servers;
 }
-function extractInvokingMcpServers(messages, serverNames = []) {
-  return new Set(collectMcpServers(messages, true, serverNames).keys());
+function extractInvokingMcpCallCounts(messages, serverNames = []) {
+  return collectMcpServers(messages, true, serverNames);
 }
 function extractUsedMcpCallCounts(messages, serverNames = []) {
   return collectMcpServers(messages, false, serverNames);
+}
+function aggregateMcpCallCounts(countsBySession) {
+  const total = new Map;
+  for (const counts of countsBySession) {
+    if (!counts)
+      continue;
+    const entries = counts instanceof Map ? counts.entries() : counts;
+    for (const [server, count] of entries) {
+      if (typeof server !== "string" || !server || typeof count !== "number" || !(count > 0))
+        continue;
+      total.set(server, (total.get(server) ?? 0) + count);
+    }
+  }
+  return total;
+}
+function extractSubagentSessionIDs(messages) {
+  const sessionIDs = new Set;
+  if (!Array.isArray(messages))
+    return sessionIDs;
+  for (const message of messages) {
+    const m = message;
+    if (!Array.isArray(m?.content))
+      continue;
+    for (const entry of m.content) {
+      const part = entry;
+      if (part?.type !== "tool" || !part.state)
+        continue;
+      if (typeof part.name !== "string" || !SUBAGENT_TOOL_NAMES.has(part.name.toLowerCase()))
+        continue;
+      const metadata = part.state.metadata;
+      if (metadata && typeof metadata === "object") {
+        const sessionID = metadata.sessionID;
+        if (typeof sessionID === "string" && sessionID.trim().length > 0)
+          sessionIDs.add(sessionID.trim());
+      }
+      const content = part.state.content;
+      if (!Array.isArray(content))
+        continue;
+      for (const item of content) {
+        const text = typeof item === "string" ? item : item?.text;
+        if (typeof text !== "string")
+          continue;
+        for (const match of text.matchAll(SUBAGENT_SESSION_ID_TEXT)) {
+          if (match[1])
+            sessionIDs.add(match[1]);
+        }
+      }
+    }
+  }
+  return sessionIDs;
 }
 
 // src/tui.tsx
@@ -1200,6 +1291,9 @@ var EMPTY_LOADED_SKILLS = new Set;
 var EMPTY_INVOKING_SKILLS = new Set;
 var EMPTY_MCP_SERVERS = new Set;
 var EMPTY_DISMISSED_IDS = new Set;
+var DESCENDANT_HISTORY_PAGE_SIZE = 200;
+var DESCENDANT_HISTORY_MAX_PAGES = 5;
+var MAX_DESCENDANT_SESSIONS = 200;
 var definePlugin = (plugin) => plugin;
 var locationKey = (location) => JSON.stringify([location.directory, location.workspaceID]);
 function createMarkdownSyntax(theme, owner) {
@@ -1497,6 +1591,16 @@ var tui_default = definePlugin({
     const [dismissedMcpBySession, setDismissedMcpBySession] = createSignal4(new Map);
     const mcpUsedCountsBySession = new Map;
     const retryingMcpBySession = new Map;
+    const knownParentBySession = new Map;
+    const descendantHistoryBySession = new Map;
+    const descendantHistoryPending = new Map;
+    const descendantSyncRequested = new Set;
+    const descendantHistoryRequested = new Set;
+    const [descendantRevision, setDescendantRevision] = createSignal4(0);
+    const bumpDescendantRevision = () => {
+      if (!disposed)
+        setDescendantRevision((revision) => revision + 1);
+    };
     const [fileSamples, setFileSamples] = createSignal4(new Map);
     const sampling = new Map;
     const backfilled = new Set;
@@ -1710,6 +1814,217 @@ var tui_default = definePlugin({
           backfilling.delete(sessionID);
       });
     };
+    const storedSessionMessages = (sessionID) => {
+      try {
+        const list = ctx.data.session?.message?.list;
+        if (typeof list !== "function")
+          return [];
+        return list(sessionID) ?? [];
+      } catch {
+        return [];
+      }
+    };
+    const mergeSessionHistory = (fetched, stored) => {
+      if (!fetched || fetched.length === 0)
+        return stored;
+      if (stored.length === 0)
+        return fetched;
+      const storedIDs = new Set;
+      for (const message of stored) {
+        const id = message?.id;
+        if (typeof id === "string" && id)
+          storedIDs.add(id);
+      }
+      if (storedIDs.size === 0)
+        return stored;
+      let firstOverlap = -1;
+      for (let index = 0;index < fetched.length; index++) {
+        const id = fetched[index]?.id;
+        if (typeof id === "string" && storedIDs.has(id)) {
+          firstOverlap = index;
+          break;
+        }
+      }
+      const olderSource = firstOverlap >= 0 ? fetched.slice(0, firstOverlap) : fetched;
+      const older = olderSource.filter((message) => {
+        const id = message?.id;
+        return typeof id === "string" && id.length > 0 && !storedIDs.has(id);
+      });
+      return older.length === 0 ? stored : [...older, ...stored];
+    };
+    const requestDescendantHistory = (sessionID) => {
+      const controller = new AbortController;
+      descendantHistoryPending.set(sessionID, controller);
+      (async () => {
+        let collectedAny = false;
+        try {
+          const collected = [];
+          let cursor;
+          let pages = 0;
+          while (pages < DESCENDANT_HISTORY_MAX_PAGES && !controller.signal.aborted && !disposed && !deletedSessions.has(sessionID)) {
+            const list = ctx.client?.message?.list;
+            if (typeof list !== "function")
+              break;
+            const response = await list({
+              sessionID,
+              limit: DESCENDANT_HISTORY_PAGE_SIZE,
+              ...cursor ? {
+                cursor
+              } : {
+                order: "desc"
+              }
+            });
+            if (controller.signal.aborted || disposed || deletedSessions.has(sessionID))
+              return;
+            const data = Array.isArray(response?.data) ? response.data : [];
+            let cut = data.length;
+            for (let index = 0;index < data.length; index++) {
+              const entry = data[index];
+              if (entry?.type === "compaction" && entry?.status === "completed") {
+                cut = index;
+                break;
+              }
+            }
+            for (let index = 0;index < cut; index++)
+              collected.push(data[index]);
+            pages++;
+            const hitCompaction = cut < data.length;
+            const next = response?.cursor?.next;
+            if (hitCompaction || typeof next !== "string" || !next)
+              break;
+            cursor = next;
+          }
+          if (controller.signal.aborted || disposed || deletedSessions.has(sessionID))
+            return;
+          if (collected.length > 0) {
+            descendantHistoryBySession.set(sessionID, collected.slice().reverse());
+            collectedAny = true;
+          }
+        } catch {} finally {
+          if (descendantHistoryPending.get(sessionID) === controller)
+            descendantHistoryPending.delete(sessionID);
+          if (collectedAny && !disposed)
+            bumpDescendantRevision();
+        }
+      })();
+    };
+    const ensureDescendantSession = (sessionID) => {
+      if (disposed || deletedSessions.has(sessionID))
+        return;
+      if (!descendantSyncRequested.has(sessionID)) {
+        descendantSyncRequested.add(sessionID);
+        try {
+          const message = ctx.data.session?.message;
+          if (message && typeof message.invalidate === "function")
+            message.invalidate(sessionID);
+          if (message && typeof message.sync === "function") {
+            const pending = message.sync(sessionID);
+            if (pending && typeof pending.catch === "function") {
+              pending.catch(() => {});
+            }
+          }
+        } catch {}
+      }
+      if (!descendantHistoryRequested.has(sessionID)) {
+        descendantHistoryRequested.add(sessionID);
+        requestDescendantHistory(sessionID);
+      }
+    };
+    const sessionInfo = (sessionID) => {
+      try {
+        return ctx.data.session?.get?.(sessionID);
+      } catch {
+        return;
+      }
+    };
+    const knownParentID = (sessionID) => {
+      const known = knownParentBySession.get(sessionID);
+      if (typeof known === "string" && known.length > 0)
+        return known;
+      const parentID = sessionInfo(sessionID)?.parentID;
+      return typeof parentID === "string" && parentID.length > 0 ? parentID : undefined;
+    };
+    const isStrictDescendant = (candidate, ancestor) => {
+      if (candidate === ancestor)
+        return false;
+      const seen = new Set([candidate]);
+      let current = knownParentID(candidate);
+      while (current) {
+        if (deletedSessions.has(current))
+          return false;
+        if (current === ancestor)
+          return true;
+        if (seen.has(current))
+          return false;
+        seen.add(current);
+        current = knownParentID(current);
+      }
+      try {
+        const root = ctx.data.session?.root?.(candidate);
+        return typeof root === "string" && root === ancestor && !deletedSessions.has(candidate);
+      } catch {
+        return false;
+      }
+    };
+    const directDescendantIDs = (sessionID, messages) => {
+      const children = new Set;
+      const add = (value) => {
+        if (typeof value !== "string" || !value || value === sessionID || deletedSessions.has(value))
+          return;
+        children.add(value);
+      };
+      for (const id of extractSubagentSessionIDs(messages))
+        add(id);
+      for (const [child, parent] of knownParentBySession) {
+        if (parent === sessionID)
+          add(child);
+      }
+      let family = [];
+      try {
+        const fn = ctx.data.session?.family;
+        if (typeof fn === "function") {
+          const result = fn(sessionID);
+          if (Array.isArray(result))
+            family = result;
+        }
+      } catch {
+        family = [];
+      }
+      for (const candidate of family) {
+        if (typeof candidate !== "string" || candidate === sessionID || deletedSessions.has(candidate))
+          continue;
+        if (isStrictDescendant(candidate, sessionID))
+          add(candidate);
+      }
+      return children;
+    };
+    const descendantMessages = (sessionID) => mergeSessionHistory(descendantHistoryBySession.get(sessionID), storedSessionMessages(sessionID));
+    const collectDescendantIDs = (rootID, rootMessages) => {
+      const result = [];
+      const seen = new Set([rootID]);
+      const queue = [{
+        id: rootID,
+        messages: rootMessages
+      }];
+      while (queue.length > 0 && result.length < MAX_DESCENDANT_SESSIONS) {
+        const current = queue.shift();
+        for (const childID of directDescendantIDs(current.id, current.messages)) {
+          if (seen.has(childID))
+            continue;
+          seen.add(childID);
+          result.push(childID);
+          if (!knownParentID(childID))
+            knownParentBySession.set(childID, current.id);
+          if (result.length >= MAX_DESCENDANT_SESSIONS)
+            break;
+          queue.push({
+            id: childID,
+            messages: descendantMessages(childID)
+          });
+        }
+      }
+      return result;
+    };
     const toggleCollapsed = () => {
       mutateUI((draft) => {
         draft.collapsed = !draft.collapsed;
@@ -1810,12 +2125,36 @@ var tui_default = definePlugin({
       ctx.data.session.message.invalidate(sessionID);
       ctx.data.session.message.sync(sessionID).catch(() => {});
     });
+    const unregisterSessionCreated = ctx.data.on("session.created", (event) => {
+      const sessionID = event?.data?.sessionID;
+      const parentID = event?.data?.parentID;
+      if (typeof sessionID !== "string" || !sessionID)
+        return;
+      if (typeof parentID === "string" && parentID) {
+        knownParentBySession.set(sessionID, parentID);
+      } else {
+        const known = sessionInfo(sessionID)?.parentID;
+        if (typeof known === "string" && known)
+          knownParentBySession.set(sessionID, known);
+      }
+      bumpDescendantRevision();
+    });
+    const unregisterDescendantEvents = ["session.tool.input.started", "session.tool.input.ended", "session.tool.called", "session.tool.progress", "session.tool.success", "session.tool.failed", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"].map((type) => ctx.data.on(type, () => {
+      bumpDescendantRevision();
+    }));
     const unregisterSessionDeleted = ctx.data.on("session.deleted", (event) => {
       const sessionID = event.data.sessionID;
       deletedSessions.add(sessionID);
+      knownParentBySession.delete(sessionID);
+      descendantHistoryPending.get(sessionID)?.abort();
+      descendantHistoryPending.delete(sessionID);
+      descendantHistoryBySession.delete(sessionID);
+      descendantSyncRequested.delete(sessionID);
+      descendantHistoryRequested.delete(sessionID);
       resetLoaded(sessionID);
       resetInvoking(sessionID);
       compactionBySession.delete(sessionID);
+      bumpDescendantRevision();
     });
     const unregisterCompactionEnded = ctx.data.on("session.compaction.ended", (event) => {
       const sessionID = event.data.sessionID;
@@ -1827,6 +2166,7 @@ var tui_default = definePlugin({
       else
         resetLoaded(sessionID);
       ensureBackfill(sessionID);
+      bumpDescendantRevision();
     });
     const skillsView = (sessionID, mode, loaded) => {
       const current = sessionID ? ctx.data.session.get(sessionID) : undefined;
@@ -2005,15 +2345,26 @@ var tui_default = definePlugin({
         });
         createEffect3(() => {
           const messages = ctx.data.session.message.list(input.sessionID);
+          descendantRevision();
           const serverNames = mcpServers().map((server) => server.name);
           const invokingSkills = extractInvokingSkillIDs(messages);
           applyLoads(input.sessionID, extractSkillLoadState(messages));
           applyInvoking(input.sessionID, invokingSkills);
           undismissKeys(setDismissedSkillsBySession, input.sessionID, invokingSkills);
-          const invokingMcp = extractInvokingMcpServers(messages, serverNames);
+          const descendantIDs = collectDescendantIDs(input.sessionID, messages);
+          for (const descendantID of descendantIDs)
+            ensureDescendantSession(descendantID);
+          const invokingCountsBySession = [extractInvokingMcpCallCounts(messages, serverNames)];
+          const usedCountsBySession = [extractUsedMcpCallCounts(messages, serverNames)];
+          for (const descendantID of descendantIDs) {
+            const childMessages = descendantMessages(descendantID);
+            invokingCountsBySession.push(extractInvokingMcpCallCounts(childMessages, serverNames));
+            usedCountsBySession.push(extractUsedMcpCallCounts(childMessages, serverNames));
+          }
+          const invokingMcp = new Set(aggregateMcpCallCounts(invokingCountsBySession).keys());
           applyInvokingMcp(input.sessionID, invokingMcp);
           undismissKeys(setDismissedMcpBySession, input.sessionID, invokingMcp);
-          const usedCounts = extractUsedMcpCallCounts(messages, serverNames);
+          const usedCounts = aggregateMcpCallCounts(usedCountsBySession);
           applyUsedMcp(input.sessionID, new Set(usedCounts.keys()));
           const previousCounts = mcpUsedCountsBySession.get(input.sessionID);
           const newlySettled = [];
@@ -2152,10 +2503,16 @@ var tui_default = definePlugin({
       for (const controller of sampling.values())
         controller.abort();
       sampling.clear();
+      for (const controller of descendantHistoryPending.values())
+        controller.abort();
+      descendantHistoryPending.clear();
       unregisterSlot();
       unregisterSkillUpdated();
       unregisterProjectUpdated();
       unregisterSkillActivated();
+      unregisterSessionCreated();
+      for (const unregister of unregisterDescendantEvents)
+        unregister();
       unregisterSessionDeleted();
       unregisterCompactionEnded();
     };
