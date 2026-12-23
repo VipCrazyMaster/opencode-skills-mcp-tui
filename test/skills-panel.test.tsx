@@ -1848,7 +1848,7 @@ test("unloaded visible skills stay black or white when theme text matches the lo
       for (const [id, name, color, dotColor] of [
         ["alpha", "Alpha", normal, normal],
         ["beta", "Beta", normal, used],
-        ["gamma", "Gamma", muted, muted],
+        ["gamma", "Gamma", normal, normal],
         ["delta", "Delta", normal, used],
       ] as const) {
         const row = view.renderer.root.findDescendantById(`skills-panel.${id}`)!
@@ -2585,7 +2585,7 @@ test("Show sidebar only hides the panel; Display scope retains loaded IDs and cu
   })
 })
 
-test("loaded hidden skills are pinned; unloaded hidden rows and token values stay muted", async () => {
+test("loaded hidden skills are pinned; hidden rows use normal color while token values stay muted", async () => {
   const [permissions, setPermissions] = createSignal<any[]>([{ action: "skill", resource: "denied", effect: "deny" }])
   const [muted, setMuted] = createSignal(RGBA.fromHex("#8b949e"))
   const [scope, setScope] = createSignal("registered")
@@ -2612,8 +2612,8 @@ test("loaded hidden skills are pinned; unloaded hidden rows and token values sta
     const order = () => skills.map((skill) => node(skill.id)).filter((row): row is Renderable => !!row)
       .toSorted((left, right) => left.y - right.y).map((row) => row.id.slice("skills-panel.".length))
     const spans = (id: string) => view.captureSpans().lines[node(id)!.y].spans.filter((span) => span.text.trim())
-    const expectManualHighlight = () => {
-      const row = spans("manual")
+    const expectRowColors = (id: string) => {
+      const row = spans(id)
       expect(row.filter((span) => !span.text.includes("tok")).every((span) => span.fg.equals(white))).toBe(true)
       expect(row.filter((span) => span.text.includes("tok")).every((span) => span.fg.equals(muted()))).toBe(true)
     }
@@ -2622,14 +2622,14 @@ test("loaded hidden skills are pinned; unloaded hidden rows and token values sta
     await view.mockMouse.click(more.x + 1, more.y)
     await view.waitForFrame((frame) => !frame.includes("1 more"))
     expect(order()).toEqual(["loaded", "manual", "visible", "shared", "denied", "missing"])
-    for (const id of ["denied", "missing"]) expect(spans(id).every((span) => span.fg.equals(muted()))).toBe(true)
-    expectManualHighlight()
+    for (const id of ["denied", "missing"]) expectRowColors(id)
+    expectRowColors("manual")
     expect(spans("loaded").some((span) => span.text.includes("Zulu") && span.fg.equals(white))).toBe(true)
     expect(spans("shared").some((span) => span.text.includes("Shared") && span.fg.equals(white))).toBe(true)
     setMuted(RGBA.fromHex("#6f767e"))
     await view.flush()
-    for (const id of ["denied", "missing"]) expect(spans(id).every((span) => span.fg.equals(muted()))).toBe(true)
-    expectManualHighlight()
+    for (const id of ["denied", "missing"]) expectRowColors(id)
+    expectRowColors("manual")
     setPermissions([{ action: "skill", resource: "denied", effect: "ask" }])
     await view.flush()
     expect(order()).toEqual(["loaded", "manual", "denied", "visible", "shared", "missing"])
@@ -2638,7 +2638,7 @@ test("loaded hidden skills are pinned; unloaded hidden rows and token values sta
     setScope("loaded")
     await view.flush()
     expect(order()).toEqual(["loaded", "manual"])
-    expectManualHighlight()
+    expectRowColors("manual")
     expect(view.captureCharFrame()).toContain("Skills (2 loaded)")
     setScope("model")
     await view.flush()
@@ -2647,7 +2647,7 @@ test("loaded hidden skills are pinned; unloaded hidden rows and token values sta
     setToken("off")
     await view.flush()
     expect(view.captureCharFrame()).not.toContain(" tok")
-    expectManualHighlight()
+    expectRowColors("manual")
   }, { width: 100 })
 })
 
@@ -4197,6 +4197,77 @@ test("parent MCP sidebar aggregates subagent invoking and used calls and syncs t
     expect(invalidated).toEqual(["child-1"])
     expect(synced).toEqual(["child-1"])
     expect(historyRequests.filter((id) => id === "child-1")).toEqual(["child-1"])
+  }, { width: 60, height: 16 })
+})
+
+test("parent skills sidebar aggregates loaded and invoking skills from subagent sessions", async () => {
+  const [rev, setRev] = createSignal(0)
+  const histories: Record<string, any[]> = {
+    "session-1": [
+      {
+        type: "assistant",
+        content: [{ type: "tool", name: "subagent", state: { status: "running", metadata: { sessionID: "child-1" } } }],
+      },
+    ],
+    "child-1": [
+      {
+        type: "assistant",
+        content: [{
+          type: "tool",
+          name: "skill",
+          state: {
+            status: "completed",
+            input: { id: "hidden-child" },
+            content: [{ type: "text", text: '<skill_content name="hidden-child">' }],
+          },
+        }],
+      },
+      { type: "user" },
+      {
+        type: "assistant",
+        content: [{ type: "tool", name: "skill", state: { status: "running", input: { id: "running-child" } } }],
+      },
+    ],
+  }
+  const skills = [
+    { id: "visible", name: "Visible", description: "Visible root skill" },
+    { id: "hidden-child", name: "Hidden Child", description: "Hidden child skill", autoinvoke: false },
+    { id: "running-child", name: "Running Child", description: "Running child skill" },
+  ]
+  const context = makeContext({
+    skills: () => skills,
+    messages: (sessionID) => { rev(); return histories[sessionID] ?? [] },
+  })
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) =>
+      frame.includes("Skills (1 loaded · 2 visible)") &&
+      normalizeDots(frame).includes("• Hidden Child") &&
+      SPINNER_FRAMES.some((char) => frame.includes(`${char} Running Child`)))
+    expect(view.captureCharFrame()).toContain("Visible")
+
+    histories["child-1"] = [
+      histories["child-1"][0],
+      { type: "user" },
+      {
+        type: "assistant",
+        content: [{
+          type: "tool",
+          name: "skill",
+          state: {
+            status: "completed",
+            input: { id: "running-child" },
+            content: [{ type: "text", text: '<skill_content name="running-child">' }],
+          },
+        }],
+      },
+      { type: "idle" },
+    ]
+    setRev(1)
+    await view.waitForFrame((frame) =>
+      frame.includes("Skills (2 loaded · 2 visible)") &&
+      normalizeDots(frame).includes("• Hidden Child") &&
+      normalizeDots(frame).includes("• Running Child") &&
+      !SPINNER_FRAMES.some((char) => frame.includes(char)))
   }, { width: 60, height: 16 })
 })
 

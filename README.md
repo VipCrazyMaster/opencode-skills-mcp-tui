@@ -19,6 +19,7 @@ One sidebar for **Skills and MCP servers** in the [OpenCode](https://opencode.ai
 
 ### Skills sidebar
 - Lists skills for the current session with loaded / invoking / hidden states.
+- **Subagent aggregation**: skill loads and invocations from child sessions roll up into the parent session's Skills sidebar (pinned, used star, green spinner), including hidden skills once loaded.
 - **Blue star `✦`** marks a skill that was loaded (used) in the current stage; **clicking the skill row dismisses its star** for this session. Clicking also performs the configured preview or `@mention` action.
 - **Green braille spinner** animates rows whose skill tool call is currently running/streaming/pending; settled calls show the blue used star again.
 - Read-only `SKILL.md` preview rendered with themed Markdown, text selection/copy, and Ctrl+click HTTP(S) links.
@@ -98,7 +99,7 @@ Run `/skills-sidebar` in the TUI to open the settings dialog.
 **Display scope**
 - `model-visible`: skills the model can discover and invoke automatically.
 - `loaded-only`: only skills successfully loaded in the current stage, including hidden ones.
-- `registered`: every skill registered for the host's current directory, including hidden ones.
+- `registered`: every skill registered for the host's current directory, including hidden ones; all entries use the normal style (use `model-visible` to see which ones the current agent can call).
 
 **Hidden skills** are omitted from the model's available list by metadata or permission rules. They are not offered for automatic discovery/invocation, but can still be explicitly loaded with `@skill-id`.
 
@@ -119,11 +120,11 @@ These are static estimates, not live context usage, cumulative consumption, or b
 | Item | Color |
 | --- | --- |
 | Skills title and expand/collapse arrow | white (dark mode) / black (light mode) |
-| Idle unloaded model-visible skill bullets and names | white / black |
+| Idle unloaded skill bullets and names (hidden included) | white / black |
 | Skill bullet while its tool call is running/streaming/pending | success green braille spinner |
 | Used skill bullet (`✦`) after a successful load | blue (`#60a5fa`) until dismissed or compaction resets it |
 | Loaded skill names, hidden included | white / black |
-| Unloaded hidden skills, header counts, token estimates | muted |
+| Header counts, token estimates | muted |
 
 ### MCP
 | Item | Color |

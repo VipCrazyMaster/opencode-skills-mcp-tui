@@ -504,7 +504,7 @@ function SkillsPanel(props) {
                 const loaded = () => props.loadedIDs().has(skill.id);
                 const invoking = () => props.invokingIDs().has(skill.id);
                 const used = () => loaded() && !props.dismissedIDs().has(skill.id);
-                const color = () => loaded() || invoking() ? normalColor() : skill.modelVisible === false ? props.theme().text.muted : normalColor();
+                const color = () => loaded() || invoking() ? normalColor() : props.scope() === "model" && skill.modelVisible === false ? props.theme().text.muted : normalColor();
                 const onRowMouseUp = (event) => {
                   if (event.button !== 0 && event.button !== 1 && event.button !== 2)
                     return;
@@ -2354,12 +2354,22 @@ var tui_default = definePlugin({
           const descendantIDs = collectDescendantIDs(input.sessionID, messages);
           for (const descendantID of descendantIDs)
             ensureDescendantSession(descendantID);
+          const aggregatedInvokingSkills = new Set(invokingSkills);
           const invokingCountsBySession = [extractInvokingMcpCallCounts(messages, serverNames)];
           const usedCountsBySession = [extractUsedMcpCallCounts(messages, serverNames)];
           for (const descendantID of descendantIDs) {
             const childMessages = descendantMessages(descendantID);
+            applyLoads(input.sessionID, {
+              loaded: extractSkillLoadState(childMessages).loaded
+            });
+            for (const id of extractInvokingSkillIDs(childMessages))
+              aggregatedInvokingSkills.add(id);
             invokingCountsBySession.push(extractInvokingMcpCallCounts(childMessages, serverNames));
             usedCountsBySession.push(extractUsedMcpCallCounts(childMessages, serverNames));
+          }
+          if (aggregatedInvokingSkills.size !== invokingSkills.size) {
+            applyInvoking(input.sessionID, aggregatedInvokingSkills);
+            undismissKeys(setDismissedSkillsBySession, input.sessionID, aggregatedInvokingSkills);
           }
           const invokingMcp = new Set(aggregateMcpCallCounts(invokingCountsBySession).keys());
           applyInvokingMcp(input.sessionID, invokingMcp);

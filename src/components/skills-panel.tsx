@@ -108,7 +108,9 @@ export function SkillsPanel(props: SkillsPanelProps) {
               const used = () => loaded() && !props.dismissedIDs().has(skill.id)
               const color = () => loaded() || invoking()
                 ? normalColor()
-                : skill.modelVisible === false ? props.theme().text.muted : normalColor()
+                : props.scope() === "model" && skill.modelVisible === false
+                  ? props.theme().text.muted
+                  : normalColor()
               // Open on mouseUp, not mouseDown: the host dialog's full-screen
               // backdrop closes the dialog on any mouseup it receives, so a
               // dialog opened during mousedown is dismissed by the release.

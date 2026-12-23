@@ -987,10 +987,11 @@ export default definePlugin({
           applyInvoking(input.sessionID, invokingSkills)
           undismissKeys(setDismissedSkillsBySession, input.sessionID, invokingSkills)
 
-          // Aggregate each session's MCP counts independently: never concatenate
-          // parent and child message arrays across a compaction boundary.
+          // Aggregate each session's MCP and skill state independently: never
+          // concatenate parent and child message arrays across a compaction boundary.
           const descendantIDs = collectDescendantIDs(input.sessionID, messages)
           for (const descendantID of descendantIDs) ensureDescendantSession(descendantID)
+          const aggregatedInvokingSkills = new Set(invokingSkills)
           const invokingCountsBySession: Map<string, number>[] = [
             extractInvokingMcpCallCounts(messages, serverNames),
           ]
@@ -999,8 +1000,16 @@ export default definePlugin({
           ]
           for (const descendantID of descendantIDs) {
             const childMessages = descendantMessages(descendantID)
+            // A child may load a skill the parent agent cannot see; parent view
+            // still surfaces it as loaded and pins it above unloaded rows.
+            applyLoads(input.sessionID, { loaded: extractSkillLoadState(childMessages).loaded })
+            for (const id of extractInvokingSkillIDs(childMessages)) aggregatedInvokingSkills.add(id)
             invokingCountsBySession.push(extractInvokingMcpCallCounts(childMessages, serverNames))
             usedCountsBySession.push(extractUsedMcpCallCounts(childMessages, serverNames))
+          }
+          if (aggregatedInvokingSkills.size !== invokingSkills.size) {
+            applyInvoking(input.sessionID, aggregatedInvokingSkills)
+            undismissKeys(setDismissedSkillsBySession, input.sessionID, aggregatedInvokingSkills)
           }
           const invokingMcp = new Set(aggregateMcpCallCounts(invokingCountsBySession).keys())
           applyInvokingMcp(input.sessionID, invokingMcp)
