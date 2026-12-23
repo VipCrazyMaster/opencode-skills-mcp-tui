@@ -50,7 +50,21 @@ One sidebar for **Skills and MCP servers** in the [OpenCode](https://opencode.ai
 
 Requires **OpenCode ≥ 2.0** and the terminal UI (TUI). Tested with OpenCode 2.6.3.
 
-### From GitHub (recommended)
+### From npm (recommended)
+
+The package name is `opencode-skills-mcp-tui`:
+
+```bash
+opencode plugin add opencode-skills-mcp-tui
+```
+
+Remove it with:
+
+```bash
+opencode plugin remove opencode-skills-mcp-tui
+```
+
+### From GitHub
 
 The compiled TUI bundle (`dist/tui.js`) is committed, so no build step is needed:
 

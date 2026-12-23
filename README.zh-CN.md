@@ -50,7 +50,21 @@
 
 要求 **OpenCode ≥ 2.0**，仅支持终端界面（TUI）；已在 OpenCode 2.6.3 上验证。
 
-### 从 GitHub 安装（推荐）
+### 从 npm 安装（推荐）
+
+正式包名为 `opencode-skills-mcp-tui`：
+
+```bash
+opencode plugin add opencode-skills-mcp-tui
+```
+
+卸载：
+
+```bash
+opencode plugin remove opencode-skills-mcp-tui
+```
+
+### 从 GitHub 安装
 
 仓库已提交编译产物 `dist/tui.js`，无需本地构建：
 
