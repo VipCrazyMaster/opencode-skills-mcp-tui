@@ -17,22 +17,27 @@ const pathFor = (p: string) => /^(?:[a-z]:[\\/]|\\\\)/i.test(p) ? win32 : posix
 const isHostWindows = process.platform === "win32"
 const normCase = (p: string) => isHostWindows ? p.toLowerCase() : p
 
+// `realpathSync.native` resolves 8.3 short names, symlinks and junctions on Windows
+// (Bun's JS-port `realpathSync` does not expand short names/subst). This matches the
+// native `realpath` used by `fs/promises` in `src/skill-admin.ts` on every platform.
+const nativeRealpathSync = realpathSync.native
+
 /**
  * Canonicalize a path even when it (or its parent) no longer exists: resolve the nearest
- * existing ancestor with realpathSync and append the remaining suffix. This keeps symlink
- * aliases (for example `/tmp` → `/private/tmp`) equal after a skill directory has been
- * moved into the trash. Never creates or writes paths.
+ * existing ancestor with `realpathSync.native` and append the remaining suffix. This keeps
+ * symlink aliases (for example `/tmp` → `/private/tmp`, or Windows junction/8.3 aliases)
+ * equal after a skill directory has been moved into the trash. Never creates or writes paths.
  */
 export function canonicalPathSync(p: string | undefined): string {
   if (!p) return ""
   try {
-    return realpathSync(p)
+    return nativeRealpathSync(p)
   } catch {}
   const segments: string[] = []
   let current = path.resolve(p)
   for (let step = 0; step < MAX_ANCESTOR_STEPS; step++) {
     try {
-      const realAncestor = realpathSync(current)
+      const realAncestor = nativeRealpathSync(current)
       return segments.length > 0 ? path.join(realAncestor, ...segments) : realAncestor
     } catch {
       const parent = path.dirname(current)
@@ -83,11 +88,14 @@ export function isDirectChildOfScopeRoot(
   if (!root) return false
   const syntax = pathFor(skillPath)
   if (syntax === win32) {
-    // Pure string comparison for foreign win32 paths: never run host fs calls on `C:\...`.
+    // Pure string fast path for win32 paths: never run host fs calls on foreign `C:\...` or UNC.
     if (win32.basename(skillPath) !== "SKILL.md") return false
     const skillDir = win32.dirname(skillPath)
     const parent = win32.dirname(skillDir)
-    return win32.resolve(parent).toLowerCase() === win32.resolve(root).toLowerCase()
+    if (win32.resolve(parent).toLowerCase() === win32.resolve(root).toLowerCase()) return true
+    // On non-Windows hosts a non-matching synthetic win32 path is not local; on Windows,
+    // fall through to canonical resolution so junction/symlink/8.3 aliases still match.
+    if (!isHostWindows) return false
   }
   if (syntax.basename(skillPath) !== "SKILL.md") return false
   const skillDir = canonicalPathSync(syntax.dirname(skillPath))

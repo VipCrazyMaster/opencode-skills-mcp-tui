@@ -564,17 +564,18 @@ var MAX_ANCESTOR_STEPS = 64;
 var pathFor2 = (p) => /^(?:[a-z]:[\\/]|\\\\)/i.test(p) ? win322 : posix2;
 var isHostWindows = process.platform === "win32";
 var normCase = (p) => isHostWindows ? p.toLowerCase() : p;
+var nativeRealpathSync = realpathSync.native;
 function canonicalPathSync(p) {
   if (!p)
     return "";
   try {
-    return realpathSync(p);
+    return nativeRealpathSync(p);
   } catch {}
   const segments = [];
   let current = path.resolve(p);
   for (let step = 0;step < MAX_ANCESTOR_STEPS; step++) {
     try {
-      const realAncestor = realpathSync(current);
+      const realAncestor = nativeRealpathSync(current);
       return segments.length > 0 ? path.join(realAncestor, ...segments) : realAncestor;
     } catch {
       const parent = path.dirname(current);
@@ -619,7 +620,10 @@ function isDirectChildOfScopeRoot(skillPath, scope, roots) {
       return false;
     const skillDir2 = win322.dirname(skillPath);
     const parent = win322.dirname(skillDir2);
-    return win322.resolve(parent).toLowerCase() === win322.resolve(root).toLowerCase();
+    if (win322.resolve(parent).toLowerCase() === win322.resolve(root).toLowerCase())
+      return true;
+    if (!isHostWindows)
+      return false;
   }
   if (syntax.basename(skillPath) !== "SKILL.md")
     return false;
@@ -1539,7 +1543,7 @@ function migrateStoredSettings(raw) {
 }
 
 // src/version.ts
-var PLUGIN_VERSION_LABEL = "v1.1.0";
+var PLUGIN_VERSION_LABEL = "v1.1.1";
 
 // src/components/skills-dialog.tsx
 var OPTIONS = [{

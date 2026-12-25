@@ -63,7 +63,7 @@ function makeSourceDir(name: string, files: Record<string, string | Buffer> = { 
 }
 
 function projectPaths(workspace: string) {
-  const wsReal = realpathSync(workspace)
+  const wsReal = realpathSync.native(workspace)
   const base = join(wsReal, ".opencode")
   return {
     wsReal,
@@ -75,7 +75,7 @@ function projectPaths(workspace: string) {
 }
 
 function userPaths(home: string) {
-  const homeReal = realpathSync(home)
+  const homeReal = realpathSync.native(home)
   const base = join(homeReal, ".config", "opencode")
   return {
     homeReal,
@@ -102,7 +102,7 @@ async function expectRejectedImport(
   expect(res.ok).toBe(false)
   if (res.ok) throw new Error("expected import rejection")
   const paths = scope === "project" ? projectPaths(workspace) : userPaths(home)
-  const name = basename(realpathSync(source))
+  const name = basename(realpathSync.native(source))
   expect(existsSync(join(paths.skills, name))).toBe(false)
   expect(existsSync(paths.staging)).toBe(true)
   expect(readdirSync(paths.staging)).toEqual([])
@@ -551,6 +551,9 @@ test("14. concurrent same-name imports let exactly one succeed and leave no stag
 
 test("15. permission failures return friendly { ok:false } results without throwing", async () => {
   if (typeof process.getuid === "function" && process.getuid() === 0) return
+  // Windows directory permission bits do not block writes (especially for administrators);
+  // POSIX continues to exercise the real chmod failure path.
+  if (process.platform === "win32") return
 
   {
     const { workspace, home } = makeEnv()
@@ -675,7 +678,7 @@ test("16. root symlink escapes are rejected while an in-home .config symlink is 
   // user .config symlink inside home is allowed and imports still work
   {
     const { workspace, home } = makeEnv()
-    const homeReal = realpathSync(home)
+    const homeReal = realpathSync.native(home)
     const dotfilesConfig = join(homeReal, "dotfiles", "config")
     mkdirSync(join(dotfilesConfig, "opencode", "skills"), { recursive: true })
     mkdirSync(join(dotfilesConfig, "opencode", ".skill-staging"), { recursive: true })
@@ -729,7 +732,7 @@ test("16. root symlink escapes are rejected while an in-home .config symlink is 
   // user .config/opencode symlink -> outside is rejected (layer-level forbidSymlink)
   {
     const { workspace, home } = makeEnv()
-    const homeReal = realpathSync(home)
+    const homeReal = realpathSync.native(home)
     mkdirSync(join(homeReal, ".config"), { recursive: true })
     const external = makeExternal("user-opencode")
     symlinkSync(external.dir, join(homeReal, ".config", "opencode"), "dir")
@@ -814,8 +817,8 @@ test("19. resolveSkillRoots(create:false) short-circuits project and user sides 
   {
     const { workspace, home } = makeEnv()
     const roots = await resolveSkillRoots({ workspaceDirectory: workspace, homeDir: home, create: false })
-    expect(roots.workspaceReal).toBe(realpathSync(workspace))
-    expect(roots.homeReal).toBe(realpathSync(home))
+    expect(roots.workspaceReal).toBe(realpathSync.native(workspace))
+    expect(roots.homeReal).toBe(realpathSync.native(home))
     allNull(roots)
     expect(existsSync(join(workspace, ".opencode"))).toBe(false)
     expect(existsSync(join(home, ".config"))).toBe(false)
@@ -827,7 +830,7 @@ test("19. resolveSkillRoots(create:false) short-circuits project and user sides 
     const workspace = tempDir("ws")
     const home = tempDir("home")
     const roots = await resolveSkillRoots({ workspaceDirectory: workspace, deps: { homeDir: home }, create: false })
-    expect(roots.homeReal).toBe(realpathSync(home))
+    expect(roots.homeReal).toBe(realpathSync.native(home))
     allNull(roots)
     expect(readdirSync(workspace)).toEqual([])
     expect(readdirSync(home)).toEqual([])
@@ -886,7 +889,7 @@ test("19. resolveSkillRoots(create:false) short-circuits project and user sides 
   // C2. <home>/.config/opencode exists but no skills/staging/trash: userConfigRoot only
   {
     const { workspace, home } = makeEnv()
-    const homeReal = realpathSync(home)
+    const homeReal = realpathSync.native(home)
     mkdirSync(join(homeReal, ".config", "opencode"), { recursive: true })
     const roots = await resolveSkillRoots({ workspaceDirectory: workspace, homeDir: home, create: false })
     expect(roots.userConfigRoot).toBe(join(homeReal, ".config", "opencode"))
@@ -933,7 +936,7 @@ test("19. resolveSkillRoots(create:false) short-circuits project and user sides 
     for (const dir of [p.base, p.skills, p.staging, p.trash, u.base, u.skills, u.staging, u.trash]) {
       expect(existsSync(dir)).toBe(true)
       expect(lstatSync(dir).isDirectory()).toBe(true)
-      expect(realpathSync(dir)).toBe(dir)
+      expect(realpathSync.native(dir)).toBe(dir)
     }
   }
   // E2. workspace supplied through a symlink alias resolves to its canonical real path
@@ -944,7 +947,7 @@ test("19. resolveSkillRoots(create:false) short-circuits project and user sides 
     symlinkSync(realWorkspace, aliasWorkspace, "dir")
     const home = tempDir("home")
     const roots = await resolveSkillRoots({ workspaceDirectory: aliasWorkspace, homeDir: home, create: true })
-    const realWs = realpathSync(realWorkspace)
+    const realWs = realpathSync.native(realWorkspace)
     expect(roots.workspaceReal).toBe(realWs)
     expect(roots.projectSkillsRoot).toBe(join(realWs, ".opencode", "skills"))
     expect(roots.projectStagingRoot).toBe(join(realWs, ".opencode", ".skill-staging"))
@@ -1013,7 +1016,7 @@ test("20. createScopes limits creation to the selected scope for resolve/import/
   // A dangerous symlink on the unselected side still fails closed without touching it.
   {
     const { workspace, home } = makeEnv()
-    const homeReal = realpathSync(home)
+    const homeReal = realpathSync.native(home)
     mkdirSync(join(homeReal, ".config"), { recursive: true })
     const external = tempDir("external-other-scope")
     writeFileAt(external, "keep.txt", "keep")

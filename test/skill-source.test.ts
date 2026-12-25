@@ -24,7 +24,7 @@ function tempDir(): string {
 
 afterAll(() => {
   for (const dir of tempRoots) {
-    if (dir.startsWith(tmpdir()) || dir.startsWith(realpathSync(tmpdir()))) {
+    if (dir.startsWith(tmpdir()) || dir.startsWith(realpathSync.native(tmpdir()))) {
       rmSync(dir, { recursive: true, force: true })
     }
   }
@@ -42,16 +42,16 @@ test("canonicalPathSync returns empty string for empty or undefined input", () =
 
 test("canonicalPathSync resolves existing paths directly with realpathSync", () => {
   const realDir = tempDir()
-  const real = realpathSync(realDir)
+  const real = realpathSync.native(realDir)
   const file = join(realDir, "ws", "skills", "foo", "SKILL.md")
   writeSkill(file)
-  expect(canonicalPathSync(file)).toBe(realpathSync(file))
+  expect(canonicalPathSync(file)).toBe(realpathSync.native(file))
   expect(canonicalPathSync(realDir)).toBe(real)
 })
 
 test("canonicalPathSync keeps symlink aliases equal after the target file is moved into trash", () => {
   const root = tempDir()
-  const realDir = realpathSync(root)
+  const realDir = realpathSync.native(root)
   writeSkill(join(root, "ws", "skills", "foo", "SKILL.md"))
   const aliasDir = join(root, "alias")
   symlinkSync(realDir, aliasDir, "dir")
@@ -60,7 +60,7 @@ test("canonicalPathSync keeps symlink aliases equal after the target file is mov
   const realSkillMd = join(realDir, "ws", "skills", "foo", "SKILL.md")
 
   // 1. While the file exists both sides canonicalize to the same real path.
-  expect(realpathSync(aliasSkillMd)).toBe(realSkillMd)
+  expect(realpathSync.native(aliasSkillMd)).toBe(realSkillMd)
   expect(canonicalPathSync(aliasSkillMd)).toBe(realSkillMd)
   expect(canonicalPathSync(realSkillMd)).toBe(realSkillMd)
   expect(isSameCanonicalPath(aliasSkillMd, realSkillMd)).toBe(true)
@@ -69,7 +69,7 @@ test("canonicalPathSync keeps symlink aliases equal after the target file is mov
   const trashFoo = join(realDir, ".skill-trash", "stamp-foo")
   mkdirSync(join(realDir, ".skill-trash"), { recursive: true })
   renameSync(join(realDir, "ws", "skills", "foo"), trashFoo)
-  expect(() => realpathSync(realSkillMd)).toThrow()
+  expect(() => realpathSync.native(realSkillMd)).toThrow()
 
   // Both alias and real lexical paths resolve the nearest existing ancestor (`.../skills`)
   // and append `foo/SKILL.md`, yielding the same canonical path.
@@ -82,7 +82,7 @@ test("canonicalPathSync keeps symlink aliases equal after the target file is mov
   // 3. Remove the parent `skills` directory too: multi-level non-existent suffix.
   const trashSkills = join(realDir, ".skill-trash", "stamp-skills")
   renameSync(join(realDir, "ws", "skills"), trashSkills)
-  expect(() => realpathSync(join(realDir, "ws", "skills"))).toThrow()
+  expect(() => realpathSync.native(join(realDir, "ws", "skills"))).toThrow()
 
   const expectedDeep = join(realDir, "ws", "skills", "foo", "SKILL.md")
   expect(canonicalPathSync(aliasSkillMd)).toBe(expectedDeep)
@@ -94,7 +94,7 @@ test("canonicalPathSync keeps symlink aliases equal after the target file is mov
 
 test("isSameCanonicalPath returns false when either side is empty or undefined", () => {
   const root = tempDir()
-  const skill = join(realpathSync(root), "SKILL.md")
+  const skill = join(realpathSync.native(root), "SKILL.md")
   writeSkill(skill)
   expect(isSameCanonicalPath("", skill)).toBe(false)
   expect(isSameCanonicalPath(skill, "")).toBe(false)
@@ -112,7 +112,7 @@ test("isSamePath normalizes lexical path forms", () => {
 
 test("sourceRootsFor canonicalizes whitelist roots through symlink aliases", () => {
   const root = tempDir()
-  const realDir = realpathSync(root)
+  const realDir = realpathSync.native(root)
   const aliasDir = join(root, "alias")
   symlinkSync(realDir, aliasDir, "dir")
 
@@ -131,7 +131,7 @@ test("sourceRootsFor defaults the user root to the current home directory", () =
 
 test("classifySkillSource and isDirectChildOfScopeRoot recognize direct local skill entries", () => {
   const root = tempDir()
-  const realDir = realpathSync(root)
+  const realDir = realpathSync.native(root)
   writeSkill(join(root, "ws", ".opencode", "skills", "foo", "SKILL.md"))
   writeSkill(join(root, "home", ".config", "opencode", "skills", "bar", "SKILL.md"))
   const aliasDir = join(root, "alias")
@@ -155,7 +155,7 @@ test("classifySkillSource and isDirectChildOfScopeRoot recognize direct local sk
 
 test("nested subpaths and non-SKILL.md files are not direct children and classify as unknown", () => {
   const root = tempDir()
-  const realDir = realpathSync(root)
+  const realDir = realpathSync.native(root)
   writeSkill(join(root, "ws", ".opencode", "skills", "foo", "SKILL.md"))
   writeSkill(join(root, "ws", ".opencode", "skills", "foo", "nested", "SKILL.md"))
   writeFileSync(join(root, "ws", ".opencode", "skills", "foo", "README.md"), "readme")
@@ -180,7 +180,7 @@ test("nested subpaths and non-SKILL.md files are not direct children and classif
 
 test("plugin and builtin sources take precedence over local whitelist roots", () => {
   const root = tempDir()
-  const realDir = realpathSync(root)
+  const realDir = realpathSync.native(root)
   const workspace = join(realDir, "ws")
   const home = join(realDir, "home")
   const roots = sourceRootsFor(workspace, home)

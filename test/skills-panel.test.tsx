@@ -1,6 +1,6 @@
 /** @jsxImportSource @opentui/solid */
 import { expect, spyOn, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import * as os from "node:os"
 import { basename, dirname, join } from "node:path"
@@ -5841,7 +5841,7 @@ test("manager SKILL list keeps denied registered skills while detail reports mod
 
 test("sub-view state machine: nav resets add, missing detail returns with warning, and confirm-trash defaults to Cancel", async () => {
   const directory = mkdtempSync(join(tmpdir(), "skills-state-machine-"))
-  const workspace = realpathSync(directory)
+  const workspace = realpathSync.native(directory)
   const skillDir = join(workspace, ".opencode", "skills", "foo")
   mkdirSync(skillDir, { recursive: true })
   writeFileSync(join(skillDir, "SKILL.md"), "---\nname: foo\ndescription: Foo\n---\nbody\n")
@@ -5919,16 +5919,25 @@ test("busy import ignores escape and tab until the action settles while keeping 
 })
 
 function makeAliasedWorkspace(prefix: string) {
-  const realRoot = realpathSync(mkdtempSync(join(tmpdir(), prefix)))
-  const aliasRoot = join("/tmp", `${prefix}${Math.random().toString(36).slice(2, 10)}`)
-  symlinkSync(realRoot, aliasRoot, "dir")
+  const realRoot = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)))
+  // Same absolute parent directory: works on Windows too (no `/tmp`), and the alias is
+  // resolved by canonicalPathSync via realpathSync.native.
+  const aliasRoot = join(dirname(realRoot), `${prefix}alias-${Math.random().toString(36).slice(2, 10)}`)
+  if (process.platform === "win32") {
+    // Absolute-target junction needs no symlink privilege on Windows.
+    try { symlinkSync(realRoot, aliasRoot, "junction") } catch { symlinkSync(realRoot, aliasRoot, "dir") }
+  } else {
+    symlinkSync(realRoot, aliasRoot, "dir")
+  }
   const realWorkspace = join(realRoot, "ws")
   const aliasWorkspace = join(aliasRoot, "ws")
   return { realRoot, aliasRoot, realWorkspace, aliasWorkspace }
 }
 
 function cleanupAliasedWorkspace(paths: { realRoot: string; aliasRoot: string }) {
-  try { rmSync(paths.aliasRoot, { force: true }) } catch {}
+  try { rmSync(paths.aliasRoot, { force: true }) } catch {
+    try { rmdirSync(paths.aliasRoot) } catch {}
+  }
   rmSync(paths.realRoot, { recursive: true, force: true })
 }
 
@@ -6100,10 +6109,10 @@ test("trash succeeds without a second 600ms recheck once the registry drops the 
 })
 
 test("user scope import succeeds when any affected location registry reflects the new skill", async () => {
-  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "skills-admin-user-import-")))
-  const home = realpathSync(mkdtempSync(join(tmpdir(), "skills-admin-home-")))
-  const other = realpathSync(mkdtempSync(join(tmpdir(), "skills-admin-default-")))
-  const sourceParent = realpathSync(mkdtempSync(join(tmpdir(), "skills-admin-src-")))
+  const workspace = realpathSync.native(mkdtempSync(join(tmpdir(), "skills-admin-user-import-")))
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), "skills-admin-home-")))
+  const other = realpathSync.native(mkdtempSync(join(tmpdir(), "skills-admin-default-")))
+  const sourceParent = realpathSync.native(mkdtempSync(join(tmpdir(), "skills-admin-src-")))
   const sourceDir = join(sourceParent, "foo")
   mkdirSync(sourceDir, { recursive: true })
   writeFileSync(join(sourceDir, "SKILL.md"), "---\nname: foo\ndescription: Foo\n---\nbody\n")
@@ -6158,9 +6167,9 @@ test("user scope import succeeds when any affected location registry reflects th
 })
 
 test("user scope trash still requires every affected location to drop the skill", async () => {
-  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "skills-admin-user-trash-")))
-  const home = realpathSync(mkdtempSync(join(tmpdir(), "skills-admin-home-")))
-  const other = realpathSync(mkdtempSync(join(tmpdir(), "skills-admin-default-")))
+  const workspace = realpathSync.native(mkdtempSync(join(tmpdir(), "skills-admin-user-trash-")))
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), "skills-admin-home-")))
+  const other = realpathSync.native(mkdtempSync(join(tmpdir(), "skills-admin-default-")))
   const skillDir = join(home, ".config", "opencode", "skills", "foo")
   mkdirSync(skillDir, { recursive: true })
   const skillMdPath = join(skillDir, "SKILL.md")
@@ -6883,10 +6892,10 @@ test("Settings page shows the plugin version row while other manager pages hide 
     host.open()
     await view.waitForFrame((frame) => frame.includes("Show sidebar") && frame.includes("Display scope"))
     const version = nodeOf(view, "manager-dialog.version")
-    expect(cell(view, "manager-dialog.version")).toBe("v1.1.0")
+    expect(cell(view, "manager-dialog.version")).toBe("v1.1.1")
     expect(version.height).toBe(1)
     expect(version.y).toBeLessThan(nodeOf(view, "manager-dialog.footer").y)
-    const versionSpan = view.captureSpans().lines[version.y].spans.find((span) => span.text.includes("v1.1.0"))!
+    const versionSpan = view.captureSpans().lines[version.y].spans.find((span) => span.text.includes("v1.1.1"))!
     expect(versionSpan.fg.equals(context.theme.text.muted)).toBe(true)
     for (const key of ["switch", "scope", "visibleSkills", "preview", "mention"]) {
       expect(nodeOf(view, `skills-sider.${key}`)).toBeDefined()
@@ -6896,7 +6905,7 @@ test("Settings page shows the plugin version row while other manager pages hide 
     for (let index = 0; index < 5; index++) view.mockInput.pressArrow("down")
     await view.waitForFrame((frame) => frame.includes("Show sidebar"))
     expect(nodeOf(view, "skills-sider.switch").backgroundColor.equals(context.theme.surface("dialog").background.action.primary.focused)).toBe(true)
-    expect(cell(view, "manager-dialog.version")).toBe("v1.1.0")
+    expect(cell(view, "manager-dialog.version")).toBe("v1.1.1")
 
     for (const page of ["mcp", "skill", "filter"] as const) {
       await clickNode(view, `manager-dialog.nav.${page}`)
@@ -6905,7 +6914,7 @@ test("Settings page shows the plugin version row while other manager pages hide 
     }
     await clickNode(view, "manager-dialog.nav.settings")
     await view.waitForFrame((frame) => frame.includes("Show sidebar") && frame.includes("Display scope"))
-    expect(cell(view, "manager-dialog.version")).toBe("v1.1.0")
+    expect(cell(view, "manager-dialog.version")).toBe("v1.1.1")
   })
 })
 
