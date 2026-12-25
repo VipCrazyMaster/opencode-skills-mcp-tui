@@ -1,19 +1,27 @@
 /** @jsxImportSource @opentui/solid */
 
 import { readFileSync } from "node:fs"
+import { homedir } from "node:os"
+import { basename, dirname } from "node:path"
 import type { Plugin } from "@opencode/plugin/tui"
 import { CliRenderEvents, CodeRenderable, InputRenderable, SyntaxStyle, TextAttributes, isRenderable } from "@opentui/core"
 import type { MouseEvent, Renderable } from "@opentui/core"
-import { Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
+import { Show, createEffect, createMemo, createRoot, createSignal, onCleanup } from "solid-js"
 import type { Accessor, Setter } from "solid-js"
-import type { LocationRef } from "@opencode/client"
+import type { LocationRef, McpServer } from "@opencode/client"
 import { useTerminalDimensions, useRenderer } from "@opentui/solid"
 import type { ResolvedTheme } from "@opencode/theme/tui"
-import { SkillsPanel } from "./components/skills-panel"
-import { McpPanel } from "./components/mcp-panel"
+import { SkillsMcpBar } from "./components/skills-mcp-bar"
 import { SkillsDialog } from "./components/skills-dialog"
 import type { SkillsSiderSettings } from "./components/skills-dialog"
 import { openUrl, resolveLinkToOpen } from "./open-link"
+import { CURRENT_SETTINGS_VERSION, defaultStoredSettings, migrateStoredSettings } from "./settings-migrate"
+import type { StoredSettings } from "./settings-migrate"
+import { DEFAULT_MANAGER_FILTERS } from "./sidebar-types"
+import type { DialogPage, ManagerFilters, SidebarTab, SkillAdminRow } from "./sidebar-types"
+import { importSkillFromDirectory, trashLocalSkill } from "./skill-admin"
+import type { AdminActionResult } from "./skill-admin"
+import { classifySkillSource, isDirectChildOfScopeRoot, isSameCanonicalPath, sourceRootsFor } from "./skill-source"
 import {
   aggregateMcpCallCounts,
   extractInvokingMcpCallCounts,
@@ -40,6 +48,7 @@ const EMPTY_DISMISSED_IDS: ReadonlySet<string> = new Set()
 const DESCENDANT_HISTORY_PAGE_SIZE = 200
 const DESCENDANT_HISTORY_MAX_PAGES = 5
 const MAX_DESCENDANT_SESSIONS = 200
+const REFRESH_MIN_SPIN_MS = 400
 
 // shortcut: runtime imports of @opencode/plugin/tui or @opencode/client/solid load
 // @opencode/schema against the host binary's embedded effect, which broke on the
@@ -221,38 +230,83 @@ function SkillPreviewDialog(props: {
 export default definePlugin({
   id: "opencode-skills-mcp-tui",
   setup(ctx) {
-    // Keep collapse per-terminal. Old in-memory settings seed the durable store on reload.
-    const [ui, mutateUI] = ctx.storage.memory<Omit<SkillsSiderSettings, "token"> & { token: SkillsSiderSettings["token"] | "metadata" | "instructions"; collapsed: boolean; displayMode?: SkillDisplayMode }>("prefs", {
-      initial: { collapsed: false, switch: "on", scope: "model", preview: "left-click", mention: "right-click", token: "off", state: "on" },
+    // Declared before createRoot so the migration/linkage effects can observe shutdown.
+    let disposed = false
+    const pendingAdminTimers = new Set<ReturnType<typeof setTimeout>>()
+    const pendingAdminResolvers = new Map<ReturnType<typeof setTimeout>, () => void>()
+
+    // Keep collapse/tab per-terminal; durable settings live in the `settings` store.
+    type SidebarMemoryState = SkillsSiderSettings & {
+      collapsed: boolean
+      activeTab: SidebarTab
+      displayMode?: SkillDisplayMode
+      filters?: ManagerFilters
+    }
+    const [ui, mutateUI] = ctx.storage.memory<SidebarMemoryState>("prefs", {
+      initial: {
+        collapsed: true, activeTab: "mcp", switch: "on", scope: "model", visibleSkills: 10,
+        preview: "left-click", mention: "right-click", token: "listing", state: "on",
+        filters: { ...DEFAULT_MANAGER_FILTERS },
+      },
     })
-    const normalizeSettings = (value: Omit<typeof ui, "collapsed">): SkillsSiderSettings => ({
-      switch: value.switch ?? "on",
-      scope: value.scope ?? value.displayMode ?? "model",
-      preview: value.preview ?? "left-click",
-      mention: value.mention ?? "right-click",
-      token: value.token === "metadata" ? "listing" : value.token === "instructions" ? "load-delta" : value.token ?? "off",
-      state: value.state ?? "on",
+    // Factory per setup so instances never share one mutable default object.
+    const [settingsStore, mutateSettings] = ctx.storage.store<StoredSettings>("settings", {
+      initial: defaultStoredSettings(),
     })
-    const [prefs, mutatePrefs] = ctx.storage.store<Omit<typeof ui, "collapsed">>("settings", {
-      initial: normalizeSettings(ui),
-    })
-    const settings = () => normalizeSettings(prefs)
+    // Read-only derivation; migration is applied to the live store by the effect below.
+    const settings = (): SkillsSiderSettings => migrateStoredSettings(settingsStore)
+    const effectiveTab = (): SidebarTab => settings().switch === "off" ? "mcp" : (ui.activeTab ?? "mcp")
     const changeSettings = (update: Partial<SkillsSiderSettings>) => {
-      void mutatePrefs((draft) => {
+      void mutateSettings((draft) => {
         // Mutate the latest disk values, not a possibly stale TUI snapshot.
-        const next = { ...normalizeSettings(draft), ...update }
+        const migrated = migrateStoredSettings(draft)
+        const next = { ...migrated, ...update }
         if (next.preview !== "off" && next.preview === next.mention) throw new Error("Mouse button conflict")
-        Object.assign(draft, next)
+        Object.assign(draft, migrated, next)
+        draft.settingsVersion = CURRENT_SETTINGS_VERSION
       }).catch((error) => {
         if (disposed) return
         ctx.ui.toast.show({
           variant: "error",
-          title: "Skills Sidebar",
+          title: "MCP & Skills Sidebar",
           message: `Failed to save skills sidebar settings: ${error instanceof Error ? error.message : String(error)}`,
           duration: 5000,
         })
       })
+      if (update.switch === "off") {
+        mutateUI((draft) => { draft.activeTab = "mcp" })
+      }
     }
+
+    const disposePrefsScope = createRoot((dispose) => {
+      let migrating = false
+      createEffect(() => {
+        const version = settingsStore.settingsVersion
+        // Initial defaults are already current; only migrate hydrated legacy records.
+        if (disposed || migrating || version === CURRENT_SETTINGS_VERSION) return
+        migrating = true
+        void mutateSettings((draft) => {
+          const migrated = migrateStoredSettings(draft)
+          Object.assign(draft, migrated)
+          draft.settingsVersion = CURRENT_SETTINGS_VERSION
+        }).catch((error) => {
+          if (disposed) return
+          ctx.ui.toast.show({
+            variant: "error",
+            title: "MCP & Skills Sidebar",
+            message: `Failed to migrate skills sidebar settings: ${error instanceof Error ? error.message : String(error)}`,
+            duration: 5000,
+          })
+        }).finally(() => { migrating = false })
+      })
+      createEffect(() => {
+        // `off` hides the SKILL tab only; force the visible tab back to MCP.
+        if (settings().switch === "off" && ui.activeTab !== "mcp") {
+          mutateUI((draft) => { draft.activeTab = "mcp" })
+        }
+      })
+      return dispose
+    })
 
     const [loadedBySession, setLoadedBySession] = createSignal(new Map<string, Set<string>>())
     const [invokingBySession, setInvokingBySession] = createSignal(new Map<string, Set<string>>())
@@ -280,7 +334,6 @@ export default definePlugin({
     )
     const compactionBySession = new Map<string, string>()
     const deletedSessions = new Set<string>()
-    let disposed = false
     let refreshID = 0
     let initialRefreshTimer: ReturnType<typeof setTimeout> | undefined
     let stopNativeSelection: (() => void) | undefined
@@ -676,6 +729,43 @@ export default definePlugin({
       })
     }
 
+    const retryMcpServer = (server: McpServer, sessionID?: string) => {
+      if (disposed || (server.status.status !== "failed" && server.status.status !== "disabled")) return
+      if (!sessionID) {
+        ctx.ui.toast.show({
+          variant: "warning",
+          title: "MCP",
+          message: `Cannot reconnect MCP server ${server.name}: no active session`,
+          duration: 5000,
+        })
+        return
+      }
+      const location = ctx.data.session.get(sessionID)?.location ?? ctx.location ?? ctx.data.location.default()
+      if (!location) return
+      let retrying = retryingMcpBySession.get(sessionID)
+      if (!retrying) {
+        retrying = new Set()
+        retryingMcpBySession.set(sessionID, retrying)
+      }
+      if (retrying.has(server.name)) return
+      retrying.add(server.name)
+      void ctx.client.mcp.connect({ server: server.name, location: { directory: location.directory } })
+        .catch((error) => {
+          if (disposed) return
+          ctx.ui.toast.show({
+            variant: "error",
+            title: "MCP",
+            message: `Failed to reconnect MCP server ${server.name}: ${error instanceof Error ? error.message : String(error)}`,
+            duration: 5000,
+          })
+        })
+        .finally(() => {
+          const active = retryingMcpBySession.get(sessionID)
+          active?.delete(server.name)
+          if (active && active.size === 0) retryingMcpBySession.delete(sessionID)
+        })
+    }
+
     const renderSkillPreview = (skill: SkillSummary, location: LocationRef) => {
       // Read the SKILL.md from disk and render it verbatim; normalize CRLF so
       // Windows line endings can't leak into the rendered lines. Unreadable
@@ -734,6 +824,77 @@ export default definePlugin({
       }
     }
 
+    const [refreshing, setRefreshing] = createSignal(false)
+    const waitAtLeast = (started: number) => new Promise<void>((resolve) => {
+      const remaining = REFRESH_MIN_SPIN_MS - (Date.now() - started)
+      if (remaining <= 0) {
+        resolve()
+        return
+      }
+      let timer: ReturnType<typeof setTimeout>
+      let settled = false
+      const finish = () => {
+        if (settled) return
+        settled = true
+        pendingAdminTimers.delete(timer)
+        pendingAdminResolvers.delete(timer)
+        resolve()
+      }
+      timer = setTimeout(finish, remaining)
+      pendingAdminTimers.add(timer)
+      pendingAdminResolvers.set(timer, finish)
+    })
+    const refreshAll = async () => {
+      if (disposed || refreshing()) return
+      setRefreshing(true)
+      const started = Date.now()
+      const route = ctx.ui.router.current()
+      const sessionID = route.type === "session" ? route.sessionID : undefined
+      const current = sessionID ? ctx.data.session.get(sessionID) : undefined
+      const location = current?.location ?? ctx.location ?? ctx.data.location.default()
+      const mcpServer = ctx.data.location.mcp?.server
+      ctx.data.location.skill.invalidate(location)
+      clearFileSamples(location)
+      mcpServer?.invalidate?.(location)
+      try {
+        const [mcpResult, skillResult] = await Promise.allSettled([
+          mcpServer?.sync ? mcpServer.sync(location) : Promise.resolve(),
+          refreshSkills(location),
+        ])
+        if (disposed) return
+        const failures: string[] = []
+        if (mcpResult.status === "rejected") {
+          failures.push(mcpResult.reason instanceof Error ? mcpResult.reason.message : String(mcpResult.reason))
+        }
+        if (skillResult.status === "rejected") {
+          failures.push(skillResult.reason instanceof Error ? skillResult.reason.message : String(skillResult.reason))
+        } else if (skillResult.value === false) {
+          failures.push("skill refresh failed")
+        }
+        await waitAtLeast(started)
+        if (disposed) return
+        if (failures.length > 0) {
+          ctx.ui.toast.show({
+            variant: "error",
+            title: "MCP & Skills",
+            message: `Failed to refresh MCP and skills: ${failures.join("; ")}`,
+            duration: 5000,
+          })
+        }
+      } catch (error) {
+        await waitAtLeast(started)
+        if (disposed) return
+        ctx.ui.toast.show({
+          variant: "error",
+          title: "MCP & Skills",
+          message: `Failed to refresh MCP and skills: ${error instanceof Error ? error.message : String(error)}`,
+          duration: 5000,
+        })
+      } finally {
+        if (!disposed) setRefreshing(false)
+      }
+    }
+
     // Retry only an empty/failed initial discovery. Do not race a slow first
     // request or repeat a successful refresh triggered by a host event.
     const initialLocation = ctx.location ?? ctx.data.location.default()
@@ -757,6 +918,147 @@ export default definePlugin({
       clearFileSamples(location)
       void refreshSkills(location)
     })
+
+    const entryMatchesSkill = (entryPath: string | undefined, skillMdPath: string): boolean => {
+      if (!entryPath || !skillMdPath) return false
+      if (isSameCanonicalPath(entryPath, skillMdPath)) return true
+      // Hosts may report the skill directory or a differently normalized trailing slash.
+      return basename(entryPath) === "SKILL.md" && isSameCanonicalPath(dirname(entryPath), dirname(skillMdPath))
+    }
+
+    const effectivePermissions = (
+      sessionID: string | undefined,
+      location: LocationRef,
+      current = sessionID ? ctx.data.session.get(sessionID) : undefined,
+      agents = ctx.data.location.agent.list(location),
+    ) => {
+      if (sessionID && !current) return []
+      const agent = current?.agent === undefined ? agents?.[0] : agents?.find((item) => item.id === current.agent)
+      return [...(agent?.permissions ?? []), ...(current?.permissions ?? [])]
+    }
+
+    const managerSkillItems = (sessionID: string | undefined, location: LocationRef): SkillAdminRow[] => {
+      const registered = ctx.data.location.skill.list(location) ?? []
+      const roots = sourceRootsFor(location.directory, homedir())
+      // Registered list only: no loaded IDs, so unregistered ghosts never appear; real permissions still drive model-visible.
+      const permissions = effectivePermissions(sessionID, location)
+      return toSummaries(registered, permissions, undefined, "registered").map((skill) => {
+        const source = classifySkillSource(skill.path, roots)
+        const deletable = (source === "project" || source === "user") &&
+          isDirectChildOfScopeRoot(skill.path, source, roots)
+        return { ...skill, source, deletable }
+      })
+    }
+
+    const runSkillAdminWithRefresh = async (
+      location: LocationRef,
+      scope: "project" | "user",
+      mode: "import" | "trash",
+      action: () => Promise<AdminActionResult>,
+    ): Promise<AdminActionResult> => {
+      const affected = new Map<string, LocationRef>()
+      affected.set(locationKey(location), location)
+      if (scope === "user") {
+        // The user skills root may belong to the default location instead of the session's.
+        const fallback = ctx.data.location.default()
+        if (fallback && !affected.has(locationKey(fallback))) affected.set(locationKey(fallback), fallback)
+      }
+      const locations = [...affected.values()]
+      const refreshLocations = async () => {
+        for (const loc of locations) {
+          // Same precedence as the existing initial refresh retry: invalidate before syncing.
+          ctx.data.location.skill.invalidate(loc)
+          clearFileSamples(loc)
+          await refreshSkills(loc)
+        }
+      }
+      const entryPresent = (loc: LocationRef, skillMdPath: string): boolean => {
+        const entries = ctx.data.location.skill.list(loc) ?? []
+        return entries.some((entry) => entryMatchesSkill(entry.path, skillMdPath))
+      }
+      const reflected = (skillMdPath: string): boolean => mode === "import"
+        // User-scope imports only need to surface in any affected location's registry.
+        ? locations.some((loc) => entryPresent(loc, skillMdPath))
+        : locations.every((loc) => !entryPresent(loc, skillMdPath))
+
+      let res: AdminActionResult
+      try {
+        res = await action()
+      } catch (error) {
+        res = { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+      if (!res.ok) {
+        if (!disposed) ctx.ui.toast.show({ variant: "error", title: "Skills", message: res.error, duration: 5000 })
+        return res
+      }
+      const okRes = res
+
+      await refreshLocations()
+      if (disposed) return { ...okRes }
+      const isReflected = () => reflected(okRes.skillMdPath)
+      const reportSuccess = () => {
+        if (disposed) return
+        ctx.ui.toast.show({ variant: "success", title: "Skills", message: okRes.message, duration: 5000 })
+      }
+      if (isReflected()) {
+        reportSuccess()
+        return { ...okRes }
+      }
+
+      // The registry can lag behind disk; re-check once before reporting an honest warning.
+      const recheck = (): Promise<boolean> => new Promise((resolve) => {
+        let timer: ReturnType<typeof setTimeout>
+        let settled = false
+        const finish = (value: boolean) => {
+          if (settled) return
+          settled = true
+          pendingAdminTimers.delete(timer)
+          pendingAdminResolvers.delete(timer)
+          resolve(value)
+        }
+        timer = setTimeout(() => {
+          if (disposed) { finish(false); return }
+          void refreshLocations().then(() => {
+            if (disposed) { finish(false); return }
+            finish(isReflected())
+          }).catch(() => finish(false))
+        }, 600)
+        pendingAdminTimers.add(timer)
+        pendingAdminResolvers.set(timer, () => finish(false))
+      })
+      const reflectedAfterRecheck = await recheck()
+      if (disposed) return { ...okRes }
+      if (reflectedAfterRecheck) {
+        reportSuccess()
+        return { ...okRes }
+      }
+      const message = `Files updated (${okRes.name}), but OpenCode's skill registry has not refreshed yet. Restart OpenCode TUI or refresh skills manually to update the list.`
+      ctx.ui.toast.show({ variant: "warning", title: "Skills", message, duration: 7000 })
+      return { ...okRes, warning: true, message }
+    }
+
+    const trashSkillItem = (location: LocationRef, row: SkillAdminRow): Promise<AdminActionResult> => {
+      const label = row.name ?? row.id
+      if (!row.deletable || (row.source !== "project" && row.source !== "user")) {
+        return Promise.resolve({ ok: false, error: `Skill "${label}" is read-only and cannot be moved to trash` })
+      }
+      if (!row.path) {
+        return Promise.resolve({ ok: false, error: `Skill "${label}" has no local SKILL.md path` })
+      }
+      const roots = sourceRootsFor(location.directory, homedir())
+      if (!isDirectChildOfScopeRoot(row.path, row.source, roots)) {
+        return Promise.resolve({ ok: false, error: `Refusing to trash skill "${label}": not a direct child of the ${row.source} skills root` })
+      }
+      const scope = row.source
+      const dirName = basename(dirname(row.path))
+      return runSkillAdminWithRefresh(location, scope, "trash", () =>
+        trashLocalSkill({
+          workspaceDirectory: location.directory,
+          scope,
+          dirName,
+          ...(scope === "user" ? { homeDir: homedir() } : {}),
+        }))
+    }
 
     // v2.0.24 does not project direct skill activations into the live client cache.
     // Refresh messages, not load flags: a later compaction must still win.
@@ -849,7 +1151,7 @@ export default definePlugin({
         ...empty,
         emptyMessage: failed ? emptyMessage : `Agent unavailable${current?.agent === undefined ? "" : `: ${current.agent}`}`,
       }
-      const permissions = [...(agent?.permissions ?? []), ...(current?.permissions ?? [])]
+      const permissions = effectivePermissions(sessionID, location, current, agents)
       return {
         skills: toSummaries(registered, permissions, loaded, mode).map((skill) => {
           const files = fileSamples().get(sampleKey(skill, location))
@@ -935,25 +1237,92 @@ export default definePlugin({
       queueMicrotask(ready)
     }
 
-    const openSettings = () => {
+    const openNativeMcp = () => {
+      ctx.renderer.clearSelection()
+      ctx.ui.dialog.clear()
+      ctx.keymap.dispatch("mcp.list")
+    }
+
+    const openManagerDialog = (initialPage: DialogPage) => {
       if (disposed) return
       stopNativeSelection?.()
       ctx.renderer.clearSelection()
-      ctx.ui.dialog.show(() => <SkillsDialog ctx={ctx} settings={settings} onChange={changeSettings} />)
-      ctx.ui.dialog.set({ size: "medium", centered: true })
+      const route = ctx.ui.router.current()
+      const sessionID = route.type === "session" ? route.sessionID : undefined
+      const location: LocationRef =
+        (sessionID ? ctx.data.session.get(sessionID)?.location : undefined) ??
+        ctx.location ??
+        ctx.data.location.default()
+      ctx.ui.dialog.show(() => (
+        <SkillsDialog
+          ctx={ctx}
+          initialPage={initialPage}
+          settings={settings}
+          onChange={changeSettings}
+          servers={() => ctx.data.location.mcp?.server?.list(location) ?? []}
+          filters={() => ui.filters ?? DEFAULT_MANAGER_FILTERS}
+          onChangeFilters={(update) => mutateUI((draft) => {
+            draft.filters = { ...(draft.filters ?? DEFAULT_MANAGER_FILTERS), ...update }
+          })}
+          onServerRetry={(server) => retryMcpServer(server, sessionID)}
+          onOpenNativeMcp={openNativeMcp}
+          skillItems={() => managerSkillItems(sessionID, location)}
+          location={() => location}
+          onImportSkill={(sourceDir, scope) => runSkillAdminWithRefresh(location, scope, "import", () =>
+            importSkillFromDirectory({
+              workspaceDirectory: location.directory,
+              sourceDir,
+              scope,
+              ...(scope === "user" ? { homeDir: homedir() } : {}),
+            }))}
+          onTrashSkill={(row) => trashSkillItem(location, row)}
+        />
+      ))
+      ctx.ui.dialog.set({ size: "large", centered: true })
     }
 
     ctx.keymap.layer(() => ({
       mode: "global",
-      commands: [{
-        id: "opencode-skills-mcp-tui.sider",
-        title: "Skills Sidebar",
-        description: "Configure the skills sidebar",
-        group: "Skills",
-        palette: true,
-        slash: { name: "skills-sidebar" },
-        run: openSettings,
-      }],
+      commands: [
+        {
+          id: "opencode-skills-mcp-tui.sider",
+          title: "MCP & Skills Sidebar",
+          description: "Configure the MCP & Skills sidebar",
+          group: "Skills",
+          palette: true,
+          slash: { name: "skills-sidebar" },
+          run: () => openManagerDialog("settings"),
+        },
+        {
+          id: "opencode-skills-mcp-tui.tab.mcp",
+          title: "Show MCP sidebar tab",
+          palette: true,
+          group: "Skills",
+          run: () => mutateUI((draft) => { draft.activeTab = "mcp"; draft.collapsed = false }),
+        },
+        {
+          id: "opencode-skills-mcp-tui.tab.skill",
+          title: "Show SKILL sidebar tab",
+          palette: true,
+          group: "Skills",
+          enabled: () => settings().switch === "on",
+          run: () => mutateUI((draft) => { draft.activeTab = "skill"; draft.collapsed = false }),
+        },
+        {
+          id: "opencode-skills-mcp-tui.toggle",
+          title: "Toggle MCP & Skills sidebar",
+          palette: true,
+          group: "Skills",
+          run: toggleCollapsed,
+        },
+        {
+          id: "opencode-skills-mcp-tui.manage",
+          title: "Open MCP & Skills manager",
+          palette: true,
+          group: "Skills",
+          run: () => openManagerDialog(effectiveTab()),
+        },
+      ],
     }))
 
     const unregisterSlot = ctx.ui.slot({
@@ -968,12 +1337,7 @@ export default definePlugin({
         })
         const panel = createMemo(() => skillsView(input.sessionID, settings().scope, loadedBySession().get(input.sessionID) ?? EMPTY_LOADED_SKILLS))
         const mcpServers = createMemo(() => ctx.data.location.mcp?.server?.list(session()?.location) ?? [])
-        createEffect(() => {
-          const location = session()?.location
-          const token = settings().token
-          if (!location || disposed || settings().switch !== "on" || (token !== "load-delta" && token !== "loaded-total")) return
-          for (const skill of panel().skills) ensureFileSamples(skill, location)
-        })
+        const slotLocation = (): LocationRef => session()?.location ?? ctx.location ?? ctx.data.location.default()
 
         // Slot renders run once, untracked. Effects follow its reactive Session
         // input and the message window instead of relying on claim re-renders.
@@ -1028,96 +1392,67 @@ export default definePlugin({
         })
 
         return (
-          <box flexDirection="column" gap={1}>
-            <Show when={mcpServers().length > 0}>
-              <McpPanel
-                ctx={ctx}
-                servers={mcpServers}
-                invoking={() => invokingMcpBySession().get(input.sessionID) ?? EMPTY_MCP_SERVERS}
-                used={() => usedMcpBySession().get(input.sessionID) ?? EMPTY_MCP_SERVERS}
-                dismissed={() => dismissedMcpBySession().get(input.sessionID) ?? EMPTY_DISMISSED_IDS}
-                onServerClick={(server) => {
-                  const sessionID = input.sessionID
-                  const used = usedMcpBySession().get(sessionID)?.has(server.name) ?? false
-                  const invoking = invokingMcpBySession().get(sessionID)?.has(server.name) ?? false
-                  const dismissed = dismissedMcpBySession().get(sessionID)?.has(server.name) ?? false
-                  if (used && !invoking && !dismissed) dismissKey(setDismissedMcpBySession, sessionID, server.name)
-                }}
-                onManageServers={() => {
-                  if (disposed) return
-                  ctx.keymap.dispatch("mcp.list")
-                }}
-                onServerRetry={(server) => {
-                  if (disposed || (server.status.status !== "failed" && server.status.status !== "disabled")) return
-                  const sessionID = input.sessionID
-                  const location = session()?.location
-                  if (!location) return
-                  let retrying = retryingMcpBySession.get(sessionID)
-                  if (!retrying) {
-                    retrying = new Set()
-                    retryingMcpBySession.set(sessionID, retrying)
-                  }
-                  if (retrying.has(server.name)) return
-                  retrying.add(server.name)
-                  void ctx.client.mcp.connect({ server: server.name, location: { directory: location.directory } })
-                    .catch((error) => {
-                      if (disposed) return
-                      ctx.ui.toast.show({
-                        variant: "error",
-                        title: "MCP",
-                        message: `Failed to reconnect MCP server ${server.name}: ${error instanceof Error ? error.message : String(error)}`,
-                        duration: 5000,
-                      })
-                    })
-                    .finally(() => {
-                      const active = retryingMcpBySession.get(sessionID)
-                      active?.delete(server.name)
-                      if (active && active.size === 0) retryingMcpBySession.delete(sessionID)
-                    })
-                }}
-                theme={() => ctx.theme}
-                themeMode={() => ctx.themeMode}
-              />
-            </Show>
-            <Show when={settings().switch === "on"}><SkillsPanel
-              skills={() => panel().skills}
-              modelVisibleCount={() => panel().modelVisibleCount}
-              registeredCount={() => panel().registeredCount}
-              scope={() => settings().scope}
-              showState={() => settings().state === "on"}
-              tokenMode={() => settings().token}
-              emptyMessage={() => panel().emptyMessage}
-              loadedIDs={() => loadedBySession().get(input.sessionID) ?? EMPTY_LOADED_SKILLS}
-              invokingIDs={() => invokingBySession().get(input.sessionID) ?? EMPTY_INVOKING_SKILLS}
-              dismissedIDs={() => dismissedSkillsBySession().get(input.sessionID) ?? EMPTY_DISMISSED_IDS}
-              theme={() => ctx.theme}
-              themeMode={() => ctx.themeMode}
-              collapsed={() => ui.collapsed}
-              onToggle={toggleCollapsed}
-              onSkillClick={(skill, button) => {
-                const sessionID = input.sessionID
-                const loaded = loadedBySession().get(sessionID)?.has(skill.id) ?? false
-                const invoking = invokingBySession().get(sessionID)?.has(skill.id) ?? false
-                const dismissed = dismissedSkillsBySession().get(sessionID)?.has(skill.id) ?? false
-                if (loaded && !invoking && !dismissed) dismissKey(setDismissedSkillsBySession, sessionID, skill.id)
-                const click = (["left-click", "middle-click", "right-click"] as const)[button]
-                if (settings().mention === click) {
-                  const location = session()?.location
-                  if (location) insertSkill(skill, location)
-                } else if (settings().preview === click) {
-                  openSkillPreview(skill, session()?.location ?? ctx.location ?? ctx.data.location.default())
-                }
-              }}
-            /></Show>
-          </box>
+          <SkillsMcpBar
+            collapsed={() => ui.collapsed}
+            activeTab={effectiveTab}
+            switchOn={() => settings().switch === "on"}
+            onToggleCollapsed={toggleCollapsed}
+            onSelectTab={(tab) => mutateUI((draft) => { draft.activeTab = tab; draft.collapsed = false })}
+            onOpenManage={() => openManagerDialog(effectiveTab())}
+            refreshing={() => refreshing()}
+            onRefresh={() => { void refreshAll() }}
+            servers={mcpServers}
+            invoking={() => invokingMcpBySession().get(input.sessionID) ?? EMPTY_MCP_SERVERS}
+            used={() => usedMcpBySession().get(input.sessionID) ?? EMPTY_MCP_SERVERS}
+            dismissed={() => dismissedMcpBySession().get(input.sessionID) ?? EMPTY_DISMISSED_IDS}
+            onServerClick={(server) => {
+              const sessionID = input.sessionID
+              const used = usedMcpBySession().get(sessionID)?.has(server.name) ?? false
+              const invoking = invokingMcpBySession().get(sessionID)?.has(server.name) ?? false
+              const dismissed = dismissedMcpBySession().get(sessionID)?.has(server.name) ?? false
+              if (used && !invoking && !dismissed) dismissKey(setDismissedMcpBySession, sessionID, server.name)
+            }}
+            onServerRetry={(server) => retryMcpServer(server, input.sessionID)}
+            skills={() => panel().skills}
+            skillScope={() => settings().scope}
+            loadedIDs={() => loadedBySession().get(input.sessionID) ?? EMPTY_LOADED_SKILLS}
+            invokingIDs={() => invokingBySession().get(input.sessionID) ?? EMPTY_INVOKING_SKILLS}
+            dismissedIDs={() => dismissedSkillsBySession().get(input.sessionID) ?? EMPTY_DISMISSED_IDS}
+            emptyMessage={() => panel().emptyMessage}
+            locationDirectory={() => slotLocation().directory}
+            visibleSkills={() => settings().visibleSkills}
+            onSkillClick={(skill, button) => {
+              const sessionID = input.sessionID
+              const loaded = loadedBySession().get(sessionID)?.has(skill.id) ?? false
+              const invoking = invokingBySession().get(sessionID)?.has(skill.id) ?? false
+              const dismissed = dismissedSkillsBySession().get(sessionID)?.has(skill.id) ?? false
+              if (loaded && !invoking && !dismissed) dismissKey(setDismissedSkillsBySession, sessionID, skill.id)
+              const click = (["left-click", "middle-click", "right-click"] as const)[button]
+              if (settings().mention === click) {
+                const location = session()?.location
+                if (location) insertSkill(skill, location)
+              } else if (settings().preview === click) {
+                openSkillPreview(skill, session()?.location ?? ctx.location ?? ctx.data.location.default())
+              }
+            }}
+            theme={() => ctx.theme}
+            themeMode={() => ctx.themeMode}
+          />
         )
       },
     })
 
     return () => {
       disposed = true
+      disposePrefsScope()
       stopNativeSelection?.()
       if (initialRefreshTimer !== undefined) clearTimeout(initialRefreshTimer)
+      for (const timer of [...pendingAdminTimers]) {
+        clearTimeout(timer)
+        pendingAdminResolvers.get(timer)?.()
+      }
+      pendingAdminTimers.clear()
+      pendingAdminResolvers.clear()
       for (const controller of backfilling.values()) controller.abort()
       backfilling.clear()
       for (const controller of sampling.values()) controller.abort()

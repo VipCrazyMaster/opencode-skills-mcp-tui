@@ -1,6 +1,6 @@
 {
   "name": "opencode-skills-mcp-tui",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "OpenCode TUI sidebar plugin for skills and MCP servers: loaded state, previews, token estimates, MCP status, reconnect controls and native dialog access",
   "type": "module",
   "license": "MIT",

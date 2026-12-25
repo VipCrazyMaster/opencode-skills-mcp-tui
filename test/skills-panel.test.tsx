@@ -1,8 +1,9 @@
 /** @jsxImportSource @opentui/solid */
 import { expect, spyOn, test } from "bun:test"
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import * as os from "node:os"
+import { basename, dirname, join } from "node:path"
 import { Show, createComponent, createRoot, createSignal, getOwner, onCleanup } from "solid-js"
 import { createData } from "@opencode/client/solid"
 import { CliRenderEvents, CodeRenderable, RGBA, Selection, SyntaxStyle, TextAttributes, TextBufferRenderable, TextTableRenderable } from "@opentui/core"
@@ -13,8 +14,12 @@ import { createStore, produce } from "solid-js/store"
 import type { Plugin } from "@opencode/plugin/tui"
 import { PluginContextProvider } from "@opencode/plugin/tui"
 import type { KeymapLayer } from "@opencode/plugin/tui/context"
-import { estimateSkillTokens, estimateSkillListingTotal, formatTokenCount } from "../src/skill-data"
-import { ActivityIndicator, SPINNER_FRAMES, SPINNER_INTERVAL_MS, USED_COLOR, USED_GLYPH } from "../src/components/activity-spinner"
+import { estimateSkillTokens, estimateTokens, formatTokenCount } from "../src/skill-data"
+import { CURRENT_SETTINGS_VERSION, defaultStoredSettings, migrateStoredSettings } from "../src/settings-migrate"
+import { badgeWidthOf, computeHeaderLayout } from "../src/components/skills-mcp-bar"
+import { DEFAULT_MANAGER_FILTERS } from "../src/sidebar-types"
+import { contrastRatio, mixRgba, pickContrastColor, relativeLuminance } from "../src/color-utils"
+import { ActivityIndicator, SPINNER_FRAMES, SPINNER_INTERVAL_MS, USED_COLOR } from "../src/components/activity-spinner"
 
 const { default: plugin } = await import(process.env.PLUGIN_TEST_ENTRY ?? "../src/tui")
 
@@ -24,18 +29,40 @@ const previewStatsLabel = (chars: number, skill: Parameters<typeof estimateSkill
 const tokenLabel = (tokens: number | undefined) => tokens === undefined ? "-" : `~${formatTokenCount(tokens)} tok`
 
 const white = RGBA.fromHex("#ffffff")
-const DOT_CHARS = ["•", USED_GLYPH, ...SPINNER_FRAMES]
+const USED_RGBA = RGBA.fromHex(USED_COLOR)
+const DOT_CHARS = ["•", ...SPINNER_FRAMES]
 /** Loaded/invoked rows in an active turn animate; normalize frames for layout/state assertions. */
 const normalizeDots = (text: string) => [...text].map((char) => DOT_CHARS.includes(char) ? "•" : char).join("")
 const isDotText = (text: string) => DOT_CHARS.some((char) => text.includes(char))
 const dotSpanOf = (spans: any[]) => spans.find((span) => isDotText(span.text))!
 const dotCharOf = (spans: any[]) => DOT_CHARS.find((char) => dotSpanOf(spans).text.includes(char))!
+function rowDotSpan(view: Awaited<ReturnType<typeof testRender>>, id: string) {
+  const node = view.renderer.root.findDescendantById(id)
+  if (!node) return undefined
+  const spans = view.captureSpans().lines[node.y]?.spans ?? []
+  return spans.find((item) => DOT_CHARS.some((char) => item.text.includes(char)))
+}
+/** Visual dot state: blue bullet = used, spinner = active invocation, otherwise idle/unloaded. */
+function rowDotState(view: Awaited<ReturnType<typeof testRender>>, id: string): "used" | "active" | "idle" | undefined {
+  const span = rowDotSpan(view, id)
+  if (!span) return undefined
+  if (SPINNER_FRAMES.some((frame) => span.text.includes(frame))) return "active"
+  return span.text.includes("•") && span.fg.equals(USED_RGBA) ? "used" : "idle"
+}
+/** A displayed loaded row shows either its blue used bullet or an active spinner. */
+const rowIsLoaded = (view: Awaited<ReturnType<typeof testRender>>, id: string) => {
+  const state = rowDotState(view, id)
+  return state === "used" || state === "active"
+}
+const rowIsIdle = (view: Awaited<ReturnType<typeof testRender>>, id: string) => rowDotState(view, id) === "idle"
 
 /** Plugin context stand-in; tests override only what they assert on. */
 const makeContext = (overrides: {
   storage?: Record<string, unknown>
   prefs?: Record<string, unknown>
+  settings?: Record<string, unknown>
   useProductionCollapsed?: boolean
+  useProductionDefaults?: boolean
   messages?: (sessionID: string) => unknown[]
   skills?: (location?: any) => unknown[]
   skillSync?: (location: any) => Promise<void>
@@ -49,6 +76,8 @@ const makeContext = (overrides: {
   messageInvalidate?: (sessionID: string) => void
   agents?: (location: any) => any[] | undefined
   mcpServers?: (location?: any) => unknown[]
+  mcpServerSync?: (location?: any) => Promise<void>
+  mcpServerInvalidate?: (location?: any) => void
   messageList?: (input: any) => Promise<any>
   fileList?: (input: any, options?: any) => Promise<any>
   mcpConnect?: (input: any) => Promise<void>
@@ -59,6 +88,7 @@ const makeContext = (overrides: {
   dialogShow?: () => void
   onDialogShow?: (render: () => any) => void
   onDialogClear?: () => void
+  dialogSet?: (options: any) => void
   keymap?: Partial<Plugin.Context["keymap"]>
 } = {}) => {
   // The host keeps reactive catalogs per location, not a single UI-wide list.
@@ -84,30 +114,57 @@ const makeContext = (overrides: {
     list(location: any) { revision(); return catalogs.get(key(location)) },
     invalidate(location: any) { ready.delete(key(location)) },
   }
+  const dialogSetCalls: any[] = []
+  const useProd = overrides.useProductionDefaults || overrides.useProductionCollapsed
   const context = {
     location: { directory: process.cwd() },
     themeMode: "dark",
     renderer: { clearSelection: overrides.clearSelection ?? (() => {}) },
     storage: {
       store: (_key: string, options: { initial: object }) => {
-        const [state, setState] = createStore(options.initial)
-        return [state, async (mutation: (draft: object) => void) => { setState(produce(mutation)) }]
+        const initialState = {
+          ...structuredClone(options.initial),
+          ...(overrides.settings ? { ...structuredClone(overrides.settings), settingsVersion: 2 } : {}),
+        }
+        const [state, setState] = createStore(structuredClone(initialState))
+        return [state, async (mutation: (draft: object) => void) => {
+          setState(produce((draft) => { mutation(draft) }))
+        }]
       },
       memory: (_key: string, options: { initial: object }) => {
-        const [state, setState] = createStore({
+        const [state, setState] = createStore(structuredClone({
           ...options.initial,
-          ...(overrides.useProductionCollapsed ? {} : { collapsed: false }),
+          ...(useProd ? {} : { collapsed: false, activeTab: "skill" }),
           ...overrides.prefs,
-        })
+        }))
         return [state, (mutation: (draft: object) => void) => setState(produce(mutation))]
       },
       ...overrides.storage,
     },
     theme: {
-      hue: { accent: { 200: white }, interactive: { 200: white } },
+      hue: {
+        accent: {
+          100: RGBA.fromHex("#eadcf7"), 200: RGBA.fromHex("#c792ea"), 300: RGBA.fromHex("#b07be0"),
+          400: RGBA.fromHex("#9d7cd8"), 500: RGBA.fromHex("#7e5cc4"), 600: RGBA.fromHex("#6548a8"),
+          700: RGBA.fromHex("#4d3784"), 800: RGBA.fromHex("#35265e"), 900: RGBA.fromHex("#1f1738"),
+        },
+        interactive: { 200: RGBA.fromHex("#4f9cf7"), 600: RGBA.fromHex("#1d4ed8") },
+      },
       categorical: [{ 200: white }],
-      background: { base: white, action: { primary: { focused: white } } },
-      text: { base: white, muted: white, feedback: { success: { base: white }, error: { base: RGBA.fromHex("#ff5555") }, warning: { base: RGBA.fromHex("#ffaa00") } } },
+      background: {
+        base: white,
+        raised: { base: RGBA.fromHex("#21262d"), high: RGBA.fromHex("#30363d"), max: RGBA.fromHex("#3d444d") },
+        action: { primary: { focused: white } },
+      },
+      border: { base: RGBA.fromHex("#30363d") },
+      text: {
+        base: white, muted: white,
+        action: { primary: { focused: white } },
+        feedback: {
+          success: { base: RGBA.fromHex("#22c55e") }, error: { base: RGBA.fromHex("#ff5555") },
+          warning: { base: RGBA.fromHex("#ffaa00") }, info: { base: white },
+        },
+      },
       markdown: {
         text: white, heading: white, strong: white, emphasis: white,
         listItem: white, blockQuote: white, code: white, link: white, linkText: white,
@@ -141,7 +198,11 @@ const makeContext = (overrides: {
           list: (location: any) => overrides.agents ? overrides.agents(location) : defaultAgents,
         },
         mcp: {
-          server: { list: (location?: any) => overrides.mcpServers?.(location) ?? [] },
+          server: {
+            list: (location?: any) => overrides.mcpServers?.(location) ?? [],
+            sync: async (location?: any) => { await overrides.mcpServerSync?.(location) },
+            invalidate: (location?: any) => { overrides.mcpServerInvalidate?.(location) },
+          },
         },
       },
       on: (name: string, callback: (event: any) => void) => overrides.on?.(name, (event) => {
@@ -160,14 +221,84 @@ const makeContext = (overrides: {
           })
           overrides.dialogShow?.()
         },
-        set: () => {},
+        set: (options: any) => {
+          dialogSetCalls.push(options)
+          overrides.dialogSet?.(options)
+        },
         clear: () => { overrides.onDialogClear?.() },
       },
       router: { current: () => ({ type: "session", sessionID: "session-1" }) },
       toast: { show: overrides.toastShow ?? (() => {}) },
     },
   }
-  return context as unknown as Plugin.Context
+  return Object.assign(context, { __dialogSetCalls: dialogSetCalls }) as unknown as Plugin.Context
+}
+
+function nodeOf(view: Awaited<ReturnType<typeof testRender>>, id: string) {
+  const node = view.renderer.root.findDescendantById(id)
+  if (!node) throw new Error(`Missing node: ${id}`)
+  return node
+}
+
+const clickPoint = (node: { x: number; y: number; width: number }) =>
+  ({ x: node.x + Math.min(2, Math.max(0, node.width - 1)), y: node.y })
+
+async function clickNode(view: Awaited<ReturnType<typeof testRender>>, id: string, button = 0) {
+  const point = clickPoint(nodeOf(view, id))
+  await view.mockMouse.click(point.x, point.y, button)
+  await view.flush()
+}
+
+async function pressNode(view: Awaited<ReturnType<typeof testRender>>, id: string, button = 0) {
+  const point = clickPoint(nodeOf(view, id))
+  await view.mockMouse.pressDown(point.x, point.y, button)
+}
+
+async function releaseNode(view: Awaited<ReturnType<typeof testRender>>, id: string, button = 0) {
+  const point = clickPoint(nodeOf(view, id))
+  await view.mockMouse.release(point.x, point.y, button)
+  await view.flush()
+}
+
+async function waitUntil(
+  view: Awaited<ReturnType<typeof testRender>>,
+  predicate: () => boolean,
+  timeoutMs = 4000,
+) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    await view.flush()
+    if (predicate()) return
+    if (Date.now() >= deadline) throw new Error("Timed out waiting for condition after " + timeoutMs + "ms")
+    await Bun.sleep(25)
+  }
+}
+
+const modalLayerOf = (host: { rawLayers: () => KeymapLayer[] }) =>
+  host.rawLayers().find((layer) => layer.mode === "modal" && layer.priority === 10)
+
+const modalCommandOf = (host: { rawLayers: () => KeymapLayer[] }, bind: string) => {
+  const layer = modalLayerOf(host)
+  if (!layer) throw new Error("Missing modal layer")
+  const command = layer.commands?.find((item) => typeof item.bind === "string" && item.bind.split(",").includes(bind))
+  if (!command) throw new Error("Missing modal command: " + bind)
+  return command
+}
+
+async function openSkillManagerPage(view: Awaited<ReturnType<typeof testRender>>, host: { rawLayers: () => KeymapLayer[]; open: () => void }) {
+  host.open()
+  await view.waitForFrame((frame) => frame.includes("Show sidebar") && frame.includes("Display scope"))
+  modalCommandOf(host, "tab").run!()
+  await view.flush()
+  modalCommandOf(host, "tab").run!()
+  await view.waitForFrame((frame) => frame.includes("skills · proj "))
+}
+
+async function openFilterManagerPage(view: Awaited<ReturnType<typeof testRender>>, host: { open: () => void }) {
+  host.open()
+  await view.waitForFrame((frame) => frame.includes("Show sidebar") && frame.includes("Display scope"))
+  await clickNode(view, "manager-dialog.nav.filter")
+  await view.waitForFrame((frame) => frame.includes("MCP status") && frame.includes("MCP name") && frame.includes("SKILL source") && frame.includes("SKILL name") && frame.includes("Clear filters"))
 }
 
 /** Fixed-session panels share a lifecycle; layout and session-switch tests stay explicit. */
@@ -189,9 +320,22 @@ async function withPanel(
   }
 }
 
+/** Slice a rendered line by terminal columns (surrogate-pair glyphs count by display width, not UTF-16 units). */
+function sliceColumns(line: string, start: number, width: number) {
+  let column = 0
+  let result = ""
+  for (const char of line) {
+    const charWidth = Bun.stringWidth(char)
+    if (column + charWidth > start && column < start + width) result += char
+    column += charWidth
+    if (column >= start + width) break
+  }
+  return result
+}
+
 function cell(view: Awaited<ReturnType<typeof testRender>>, id: string) {
   const node = view.renderer.root.findDescendantById(id)!
-  return view.captureCharFrame().split("\n")[node.y].slice(node.x, node.x + node.width).trim()
+  return sliceColumns(view.captureCharFrame().split("\n")[node.y], node.x, node.width).trim()
 }
 
 async function waitForMarkdown(view: Awaited<ReturnType<typeof testRender>>) {
@@ -219,22 +363,27 @@ async function withSider(
     dispatches: string[]
     submits: () => number
     cleanup: () => void
+    setCalls: any[]
+    rawLayers: () => KeymapLayer[]
     change: (setting: string, direction?: "left" | "right" | "enter") => Promise<void>
   }) => Promise<void>,
   { width = 80, height = 26, kittyKeyboard = false, nativeReady = true as boolean | (() => boolean), onNativeOpen = () => {}, text = "keep @file ", shell = false, sessionID = () => "session-1" } = {},
 ) {
   const [dialog, setDialog] = createSignal<() => any>()
   const layers = new Set<() => KeymapLayer>()
+  const setCalls: any[] = []
   const dispatches: string[] = []
   const draft = { text, files: [{ uri: "file:///keep.txt" }], skills: [] as any[] }
   let prompt!: TextareaRenderable
   let sidebar!: (input: { sessionID: string }) => any
   let submits = 0
+  const commandEnabled = (command: any) => typeof command.enabled === "function" ? command.enabled() : command.enabled !== false
   const commands = () => [...layers].map((layer) => layer())
     .filter((layer) => (layer.mode === "global" || (layer.mode ?? "base") === (dialog() ? "modal" : "base")))
     .filter((layer) => typeof layer.enabled === "function" ? layer.enabled() : layer.enabled !== false)
     .toSorted((a, b) => (b.priority ?? 0) - (a.priority ?? 0))
     .flatMap((layer) => layer.commands ?? [])
+    .filter(commandEnabled)
     .concat(dialog() ? [{ bind: "escape", run: () => setDialog(undefined) }] : [])
 
   function NativeSkills() {
@@ -280,12 +429,17 @@ async function withSider(
     dialog: {
       show: (render: () => any) => setDialog(() => () => <PluginContextProvider value={context}>{render()}</PluginContextProvider>),
       clear: () => setDialog(undefined),
-      set: () => {},
+      set: (options: any) => { setCalls.push(options) },
     },
   })
   Object.assign(context.theme, {
-    hue: { ...context.theme.hue, accent: { 200: RGBA.fromHex("#c792ea") } },
-    background: { base: RGBA.fromHex("#161b22"), formfield: { focused: RGBA.fromHex("#21262d") }, action: { primary: { focused: RGBA.fromHex("#fab283") } } },
+    hue: { ...context.theme.hue, accent: { ...context.theme.hue.accent, 200: RGBA.fromHex("#c792ea") } },
+    background: {
+      ...context.theme.background,
+      base: RGBA.fromHex("#161b22"),
+      formfield: { focused: RGBA.fromHex("#21262d") },
+      action: { primary: { focused: RGBA.fromHex("#fab283") } },
+    },
     text: { ...context.theme.text, action: { primary: { focused: RGBA.fromHex("#161b22") } }, formfield: { focused: white } },
   })
   const pluginCleanup = plugin.setup!(context) as () => void
@@ -314,9 +468,9 @@ async function withSider(
   const escape = () => view.mockInput.pressKeys(["ESCAPE"], 100)
   const change = async (setting: string, direction: "left" | "right" | "enter" = "right") => {
     open()
-    await view.waitForFrame((frame) => frame.includes("Skills Sidebar"))
+    await view.waitForFrame((frame) => frame.includes("Show sidebar") && frame.includes("Display scope"))
     view.mockInput.pressKey("HOME")
-    const index = ["switch", "scope", "token", "state", "preview", "mention"].indexOf(setting)
+    const index = ["switch", "scope", "visibleSkills", "preview", "mention"].indexOf(setting)
     expect(index).toBeGreaterThanOrEqual(0)
     for (let i = 0; i < index; i++) view.mockInput.pressArrow("down")
     if (direction === "enter") view.mockInput.pressEnter()
@@ -327,7 +481,7 @@ async function withSider(
   }
   try {
     await view.flush()
-    await check(view, { open, escape, prompt, draft, dispatches, submits: () => submits, cleanup, change })
+    await check(view, { open, escape, prompt, draft, dispatches, submits: () => submits, cleanup, setCalls, rawLayers: () => [...layers].map((layer) => layer()), change })
   } finally {
     cleanup()
     view.renderer.keyInput.off("keypress", onKey)
@@ -336,7 +490,7 @@ async function withSider(
   }
 }
 
-test("left and right sidebar headers toggle on release without opening settings", async () => {
+test("left and right sidebar headers click on release without opening settings; badges select and only the arrow toggles collapse", async () => {
   let render!: (input: { sessionID: string }) => any
   let unregistered = false
   let dialogShown = 0
@@ -367,7 +521,7 @@ test("left and right sidebar headers toggle on release without opening settings"
     },
   ]
   const context = makeContext({
-    prefs: { mention: "off" },
+    settings: { mention: "off" },
     messages: () => { messageRevision(); return messages },
     skills: () => [{ id: "alpha", name: "alpha", description: "Alpha", content: "# Alpha" }, { id: "beta", name: "beta", description: "Beta", content: "# Beta" }],
     on: (name, callback) => {
@@ -402,45 +556,94 @@ test("left and right sidebar headers toggle on release without opening settings"
       skills: [{ id: "alpha", name: "alpha" }],
     })
     setMessageRevision(1)
+    // Only the arrow toggles collapse/expand, once per left release, never on press; middle clicks stay no-ops.
     for (const button of [0, 2] as const) {
-      // Both buttons on the arrow or label toggle once per release, never on press.
-      for (const x of [0, 4]) {
-        await view.mockMouse.pressDown(x, 0, button)
-        expect(view.captureCharFrame()).toContain("▼ Skills")
-        expect(dialogShown).toBe(0)
-        await view.mockMouse.release(x, 0, button)
-        await view.flush()
-        expect(view.captureCharFrame()).toContain("▶ Skills")
-        await view.waitForFrame((frame) => frame.includes("▶ Skills"))
-        expect(view.captureCharFrame()).toContain("2 loaded · 2 visible")
+      await pressNode(view, "mcp-skill-bar.toggle", button)
+      expect(view.captureCharFrame()).toContain("▼")
+      expect(view.captureCharFrame()).toContain("alpha")
+      expect(dialogShown).toBe(0)
+      await releaseNode(view, "mcp-skill-bar.toggle", button)
+      if (button === 0) {
+        await view.waitForFrame((frame) => frame.includes("▶"))
         expect(view.captureCharFrame()).not.toContain("alpha")
-        await view.mockMouse.click(x, 0, 1)
-        await view.flush()
-        expect(view.captureCharFrame()).toContain("▶ Skills")
-        expect(dialogShown).toBe(0)
-        await view.mockMouse.click(x, 0, button)
-        await view.waitForFrame((frame) => frame.includes("▼ Skills") && frame.includes("alpha"))
+        expect(view.captureCharFrame()).toContain("MCP ")
+        expect(view.captureCharFrame()).toContain("SKILL  2")
+      } else {
+        expect(view.captureCharFrame()).toContain("▼")
+      }
+      await view.mockMouse.click(nodeOf(view, "mcp-skill-bar.toggle").x + 1, nodeOf(view, "mcp-skill-bar.toggle").y, 1)
+      await view.flush()
+      expect(view.captureCharFrame()).toContain(button === 0 ? "▶" : "▼")
+      expect(dialogShown).toBe(0)
+      if (button === 0) {
+        await clickNode(view, "mcp-skill-bar.toggle")
+        await view.waitForFrame((frame) => frame.includes("▼") && frame.includes("alpha"))
         expect(dialogShown).toBe(0)
       }
     }
+    // Clicking the active SKILL badge never collapses, on press/release or middle click.
+    for (const button of [0, 2] as const) {
+      await pressNode(view, "mcp-skill-bar.tab-skill", button)
+      expect(view.captureCharFrame()).toContain("▼")
+      expect(view.captureCharFrame()).toContain("alpha")
+      await releaseNode(view, "mcp-skill-bar.tab-skill", button)
+      await view.flush()
+      expect(view.captureCharFrame()).toContain("▼")
+      expect(view.captureCharFrame()).toContain("alpha")
+      expect(dialogShown).toBe(0)
+    }
+    for (let index = 0; index < 3; index++) await clickNode(view, "mcp-skill-bar.tab-skill")
+    expect(view.captureCharFrame()).toContain("▼")
+    expect(view.captureCharFrame()).toContain("alpha")
+
+    // Inactive badge selects its tab and expands; repeated clicks on the now-active badge keep it expanded.
+    await clickNode(view, "mcp-skill-bar.tab-mcp")
+    await view.waitForFrame((frame) => frame.includes("▼") && frame.includes("MCP  0") && frame.includes("No MCP servers configured"))
+    for (let index = 0; index < 3; index++) await clickNode(view, "mcp-skill-bar.tab-mcp")
+    expect(view.captureCharFrame()).toContain("▼")
+    expect(view.captureCharFrame()).toContain("No MCP servers configured")
+    expect(dialogShown).toBe(0)
+    // Collapsed MCP tab expands when its active badge is clicked (no fold).
+    await clickNode(view, "mcp-skill-bar.toggle")
+    await view.waitForFrame((frame) => frame.includes("▶"))
+    await clickNode(view, "mcp-skill-bar.tab-mcp")
+    await view.waitForFrame((frame) => frame.includes("▼") && frame.includes("No MCP servers configured"))
+    expect(dialogShown).toBe(0)
+    // Back to SKILL, then collapse and click its active badge: expands again instead of staying folded.
+    await clickNode(view, "mcp-skill-bar.tab-skill")
+    await view.waitForFrame((frame) => frame.includes("▼") && frame.includes("alpha"))
+    await clickNode(view, "mcp-skill-bar.toggle")
+    await view.waitForFrame((frame) => frame.includes("▶"))
+    await clickNode(view, "mcp-skill-bar.tab-skill")
+    await view.waitForFrame((frame) => frame.includes("▼") && frame.includes("alpha"))
+    expect(dialogShown).toBe(0)
     expect(clearSelectionCalls).toBe(0)
     for (const button of [0, 2] as const) {
       const before = dialogShown
-      await view.mockMouse.pressDown(4, 1, button)
+      await pressNode(view, "skills-panel.alpha", button)
       expect(dialogShown).toBe(before)
-      await view.mockMouse.release(4, 1, button)
-      await view.flush()
+      await releaseNode(view, "skills-panel.alpha", button)
       expect(dialogShown).toBe(before + (button === 0 ? 1 : 0))
       // Clear leftover selections so the host backdrop can dismiss on one click.
       expect(clearSelectionCalls).toBe(dialogShown)
-      expect(view.captureCharFrame()).toContain("▼ Skills (2 loaded · 2 visible)")
+      expect(view.captureCharFrame()).toContain("▼")
+      await waitUntil(view, () => rowIsLoaded(view, "skills-panel.alpha") && rowIsLoaded(view, "skills-panel.beta"))
     }
-    // Middle clicks keep their previous no-op behavior.
-    await view.mockMouse.click(4, 0, 1)
-    await view.mockMouse.click(4, 1, 1)
+    // Gear clicks toggle the manager dialog once per release; middle clicks stay no-ops.
+    for (const button of [0, 2] as const) {
+      const before = dialogShown
+      await pressNode(view, "mcp-skill-bar.manage", button)
+      expect(dialogShown).toBe(before)
+      await releaseNode(view, "mcp-skill-bar.manage", button)
+      expect(dialogShown).toBe(before + (button === 0 ? 1 : 0))
+      expect(clearSelectionCalls).toBe(dialogShown)
+      expect(view.captureCharFrame()).toContain("▼")
+    }
+    await view.mockMouse.click(nodeOf(view, "mcp-skill-bar.toggle").x + 1, nodeOf(view, "mcp-skill-bar.toggle").y, 1)
+    await view.mockMouse.click(nodeOf(view, "mcp-skill-bar.manage").x + 1, nodeOf(view, "mcp-skill-bar.manage").y, 1)
     await view.flush()
-    expect(view.captureCharFrame()).toContain("▼ Skills")
-    expect(dialogShown).toBe(1)
+    expect(view.captureCharFrame()).toContain("▼")
+    expect(dialogShown).toBe(2)
   } finally {
     cleanup()
     view.renderer.destroy()
@@ -454,13 +657,16 @@ test("collapsing stays per-terminal instead of syncing across TUI instances", as
   // TUI instances, storage.memory is scoped to one TUI process. Both contexts
   // here share one durable backend, so using storage.store for the collapse
   // toggle would flip the other terminal too (the reported bug).
-  const [sharedDurable, setSharedDurable] = createStore({ collapsed: false })
+  const [sharedDurable, setSharedDurable] = createStore({ ...defaultStoredSettings(), collapsed: false })
   let storeCalls = 0
   let durableWrites = 0
   const memories: { collapsed: boolean }[] = []
   const renders: ((input: { sessionID: string }) => any)[] = []
   const makeTerminalContext = () => {
-    const [memoryState, setMemoryState] = createStore({ collapsed: false })
+    const [memoryState, setMemoryState] = createStore({
+      collapsed: false, activeTab: "skill", switch: "on", scope: "model",
+      preview: "left-click", mention: "right-click", token: "listing", state: "on",
+    })
     memories.push(memoryState)
     return makeContext({
       storage: {
@@ -489,10 +695,10 @@ test("collapsing stays per-terminal instead of syncing across TUI instances", as
     </box>
   ), { width: 40, height: 16 })
   try {
-    await view.waitForFrame((frame) => frame.includes("alpha") && frame.includes("▼ Skills"))
+    await view.waitForFrame((frame) => frame.includes("alpha") && frame.includes("▼"))
     // Collapse in the first terminal…
-    await view.mockMouse.click(4, 0)
-    await view.waitForFrame((frame) => frame.includes("▶ Skills"))
+    await clickNode(view, "mcp-skill-bar.toggle")
+    await view.waitForFrame((frame) => frame.includes("▶") && !frame.includes("alpha"))
     // …the second terminal keeps its own state, and no shared durable write happened.
     expect(memories[0].collapsed).toBe(true)
     expect(memories[1].collapsed).toBe(false)
@@ -522,7 +728,7 @@ test("preview dialog renders wrapped description and body without title or overl
   })
   await withPanel(context, async (view) => {
     await view.waitForFrame((frame) => frame.includes("find-skills"))
-    await view.mockMouse.click(4, 1)
+    await clickNode(view, "skills-panel.find-skills")
     const fromStyles = spyOn(SyntaxStyle, "fromStyles")
     const dialogView = await testRender(() => (
       <box width="100%" height={20}>{dialogRender()}</box>
@@ -563,7 +769,7 @@ test("preview dialog closes through its own modal escape binding", async () => {
   })
   await withPanel(context, async (view) => {
     await view.waitForFrame((frame) => frame.includes("alpha"))
-    await view.mockMouse.click(4, 1)
+    await clickNode(view, "skills-panel.alpha")
     const dialogView = await testRender(() => (
       <box width="100%" height={20}>{dialogRender()}</box>
     ), { width: 110, height: 24 })
@@ -615,10 +821,10 @@ for (const initialMode of ["light", "dark"] as const) {
     await withPanel(context, async (view) => {
       await view.waitForFrame((frame) => frame.includes("alpha"))
       const sidebarSpans = view.captureSpans().lines.flatMap((line) => line.spans)
-      for (const text of ["Skills", "▼", "alpha", "•"]) {
+      for (const text of ["▼", "alpha", "•"]) {
         expect(sidebarSpans.find((span) => span.text.includes(text))!.fg.equals(RGBA.fromHex(initialMode === "light" ? "#000000" : "#ffffff"))).toBe(true)
       }
-      await view.mockMouse.click(4, 1)
+      await clickNode(view, "skills-panel.alpha")
       const dialogView = await testRender(() => dialogRender(), { width: 110, height: 40 })
       const nodes: (TextBufferRenderable | TextTableRenderable)[] = []
       const visit = (node: Renderable) => {
@@ -703,7 +909,7 @@ test("overview plugin data is italic and separated from the raw SKILL.md without
   try {
     await withPanel(context, async (view) => {
       await view.waitForFrame((frame) => frame.includes("find-skills"))
-      await view.mockMouse.click(4, 1)
+      await clickNode(view, "skills-panel.find-skills")
       const dialogView = await testRender(() => (
         <box width="100%" height={20}>{dialogRender()}</box>
       ), { width: 110, height: 24 })
@@ -782,7 +988,7 @@ test.each([
   })
   await withPanel(context, async (view) => {
     await view.waitForFrame((frame) => frame.includes("opencode"))
-    await view.mockMouse.click(4, 1)
+    await clickNode(view, "skills-panel.opencode")
     const dialogView = await testRender(() => dialogRender(), { width: 80, height: 24 })
     try {
       await waitForMarkdown(dialogView)
@@ -895,14 +1101,12 @@ test("deleting a session invalidates its pending history and live scans", async 
     on: (name, callback) => { events.set(name, callback); return () => events.delete(name) },
   })
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) => frame.includes("alpha"))
-    await view.mockMouse.click(4, 0)
-    await view.waitForFrame((frame) => frame.includes("1 loaded · 1 visible"))
+    await waitUntil(view, () => rowDotState(view, "skills-panel.alpha") === "used")
     events.get("session.deleted")!({ data: { sessionID: "session-1" } })
     pending.resolve({ data: [{ type: "skill", skill: "alpha", name: "alpha" }], cursor: { next: "older" } })
     await Bun.sleep(0)
     setRevision(1)
-    await view.waitForFrame((frame) => frame.includes("0 loaded · 1 visible"))
+    await waitUntil(view, () => view.captureCharFrame().includes("alpha") && rowIsIdle(view, "skills-panel.alpha"))
     expect(historyCalls).toBe(1)
   })
 })
@@ -984,8 +1188,8 @@ test.each(["session", "skills", "agents"])("empty panel waits for the %s cache i
       setReady(true)
       pending.resolve()
       await view.waitForFrame((frame) => frame.includes("No skills registered"))
-      expect(view.captureCharFrame()).toContain("Skills (0 loaded · 0 visible)")
-      expect(view.captureCharFrame()).not.toContain(" tok")
+      expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
+      expect(view.captureCharFrame()).not.toContain(" est.")
     } finally { pending.resolve() }
   })
 })
@@ -1000,7 +1204,7 @@ test("a registered catalog hidden entirely by metadata is not reported as unregi
   await withPanel(context, async (view) => {
     await view.waitForFrame((frame) => frame.includes("No model-visible skills"))
     expect(view.captureCharFrame()).not.toContain("No skills registered")
-    expect(view.captureCharFrame()).toContain("Skills (0 loaded · 0 visible)")
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
   })
 })
 
@@ -1170,8 +1374,7 @@ test("historical loads restore once per session and stay isolated on revisit", a
     await view.waitForFrame((frame) => frame.includes("beta") && frame.indexOf("alpha") < frame.indexOf("beta"))
     setSessionID("session-1")
     await view.waitForFrame((frame) => frame.includes("alpha") && frame.indexOf("beta") < frame.indexOf("alpha"))
-    await view.mockMouse.click(4, 0)
-    await view.waitForFrame((frame) => frame.includes("1 loaded · 2 visible"))
+    await waitUntil(view, () => rowDotState(view, "skills-panel.beta") === "used" && rowIsIdle(view, "skills-panel.alpha"))
     expect(calls).toEqual(["session-1", "session-2"])
   } finally {
     cleanup()
@@ -1199,30 +1402,33 @@ test.each(["manual", "auto"])("successful %s compaction removes loaded-only hidd
   await withPanel(context, async (view) => {
     const foreground = (name: string) => view.captureSpans().lines.flatMap((line) => line.spans)
       .find((span) => span.text.includes(name))!.fg
-    await view.waitForFrame((frame) => frame.includes("Skills (2 loaded · 1 visible)"))
+    await waitUntil(view, () => rowIsLoaded(view, "skills-panel.alpha") && rowIsLoaded(view, "skills-panel.beta"))
     expect(foreground("alpha").equals(white)).toBe(true)
     expect(foreground("beta").equals(white)).toBe(true)
     const compaction = { id: "msg_compact", type: "compaction", reason, summary: "alpha and beta were loaded", recent: '<skill_content name="beta">' }
     for (const status of ["running", "failed"]) {
       setMessages([...old, { ...compaction, status }])
       await view.flush()
-      expect(view.captureCharFrame()).toContain("Skills (2 loaded · 1 visible)")
+      expect(rowIsLoaded(view, "skills-panel.alpha")).toBe(true)
+      expect(rowIsLoaded(view, "skills-panel.beta")).toBe(true)
       expect(foreground("beta").equals(white)).toBe(true)
     }
     setMessages([...old, { ...compaction, status: "completed" }])
     events.get("session.compaction.ended")!({ data: { sessionID: "session-1", reason } })
-    await view.waitForFrame((frame) => frame.includes("Skills (0 loaded · 1 visible)"))
+    await waitUntil(view, () => view.renderer.root.findDescendantById("skills-panel.beta") === undefined)
     expect(foreground("alpha").equals(white)).toBe(true)
-    expect(view.captureCharFrame()).not.toContain("• beta")
+    expect(view.captureCharFrame()).not.toContain("beta")
     // A cache rescan and a preview must not revive the old loads.
     setMessages([...messages(), { id: "msg_plain", type: "user", text: "continue" }])
     await view.flush()
-    await view.mockMouse.click(4, 1)
-    expect(view.captureCharFrame()).toContain("Skills (0 loaded · 1 visible)")
-    expect(view.captureCharFrame()).not.toContain("• beta")
-    await view.mockMouse.click(4, 0)
-    await view.flush()
-    expect(view.captureCharFrame()).toContain("▶ Skills (0 loaded · 1 visible)")
+    await clickNode(view, "skills-panel.alpha")
+    expect(view.renderer.root.findDescendantById("skills-panel.beta")).toBeUndefined()
+    expect(view.captureCharFrame()).not.toContain("beta")
+    await clickNode(view, "mcp-skill-bar.toggle")
+    await view.waitForFrame((frame) => frame.includes("▶"))
+    expect(view.captureCharFrame()).not.toContain("alpha")
+    await clickNode(view, "mcp-skill-bar.toggle")
+    await waitUntil(view, () => view.captureCharFrame().includes("▼") && view.captureCharFrame().includes("alpha"))
     setMessages([...messages(), {
       id: "msg_reload", type: "assistant", content: [{
         type: "tool", name: "skill", state: {
@@ -1231,8 +1437,8 @@ test.each(["manual", "auto"])("successful %s compaction removes loaded-only hidd
         },
       }],
     }])
-    await view.waitForFrame((frame) => frame.includes("Skills (1 loaded · 1 visible)"))
-    await view.mockMouse.click(4, 0)
+    await waitUntil(view, () => rowIsLoaded(view, "skills-panel.beta")
+      && view.captureCharFrame().indexOf("beta") < view.captureCharFrame().indexOf("alpha"))
     await view.flush()
     expect(foreground("alpha").equals(white)).toBe(true)
     expect(foreground("beta").equals(white)).toBe(true)
@@ -1272,19 +1478,19 @@ test("host event projection changes the same compaction message in place and cle
   }
   try {
     await withPanel(context, async (view) => {
-      await view.waitForFrame((frame) => frame.includes("Skills (1 loaded · 1 visible)"))
+      await waitUntil(view, () => rowDotState(view, "skills-panel.alpha") === "used")
       emit("session.compaction.started", "evt_failed", { recent: "" })
       await view.flush()
-      expect(view.captureCharFrame()).toContain("Skills (1 loaded · 1 visible)")
+      expect(rowDotState(view, "skills-panel.alpha")).toBe("used")
       emit("session.compaction.failed", "evt_failure", { error: { type: "compaction.interrupted", message: "Cancelled" } })
       await view.flush()
-      expect(view.captureCharFrame()).toContain("Skills (1 loaded · 1 visible)")
+      expect(rowDotState(view, "skills-panel.alpha")).toBe("used")
       emit("session.compaction.started", "evt_success", { recent: "" })
       await view.flush()
       const running = data.session.message.get("session-1", "msg_success")
       expect(running?.type).toBe("compaction")
       emit("session.compaction.ended", "evt_end", { text: "alpha was loaded", recent: '<skill_content name="alpha">' })
-      await view.waitForFrame((frame) => frame.includes("Skills (0 loaded · 1 visible)"))
+      await waitUntil(view, () => rowIsIdle(view, "skills-panel.alpha"))
       expect(data.session.message.get("session-1", "msg_success")).toBe(running)
       expect((running as any).status).toBe("completed")
       expect(data.session.message.list("session-1").length).toBe(3)
@@ -1298,7 +1504,7 @@ test("direct activation refreshes the real host message cache without bypassing 
   let history: any[] = []
   const events = new Map<string, (event: any) => void>()
   const context = makeContext({
-    prefs: { scope: "loaded" },
+    settings: { scope: "loaded" },
     skills: () => [{ id: "manual", name: "Manual", description: "Manual", autoinvoke: false }],
     messageList: async () => ({ data: [...history].reverse(), cursor: {} }),
     on: (name, callback) => { events.set(name, callback); return () => events.delete(name) },
@@ -1325,14 +1531,14 @@ test("direct activation refreshes the real host message cache without bypassing 
       // The host omits this event; the plugin must refresh the authoritative messages.
       expect(data.session.message.list("session-1")).toEqual([])
       events.get(activation.type)!(activation)
-      await view.waitForFrame((frame) => frame.includes("Skills (1 loaded)") && normalizeDots(frame).includes("• Manual"))
+      await waitUntil(view, () => rowDotState(view, "skills-panel.manual") === "used")
       history.push({ id: "msg_compacted", type: "compaction", status: "completed", text: "Manual mentioned in summary", recent: "", time: { created: 3, completed: 4 } })
       // Even a late direct-activation notification cannot resurrect a pre-compaction load.
       events.get(activation.type)!(activation)
-      await view.waitForFrame((frame) => frame.includes("Skills (0 loaded)") && frame.includes("No skills loaded"))
+      await view.waitForFrame((frame) => frame.includes("No skills loaded") && !frame.includes("Manual"))
       history.push({ id: "msg_reloaded", type: "skill", skill: "manual", name: "Manual", text: "Manual body", time: { created: 5 } })
       events.get(activation.type)!({ ...activation, id: "evt_reloaded", created: 5 })
-      await view.waitForFrame((frame) => frame.includes("Skills (1 loaded)") && normalizeDots(frame).includes("• Manual"))
+      await waitUntil(view, () => rowDotState(view, "skills-panel.manual") === "used")
     })
     expect(events.size).toBe(0)
   } finally { disposeData() }
@@ -1362,13 +1568,13 @@ test("restart backfill restores only current-stage hidden rows and keeps session
       get sessionID() { return sessionID() },
     }), { width: 60, height: 12 })
     try {
-      await view.waitForFrame((frame) => frame.includes("Skills (1 loaded · 1 visible)") && normalizeDots(frame).includes("• beta"))
+      await waitUntil(view, () => rowDotState(view, "skills-panel.beta") === "used" && rowIsIdle(view, "skills-panel.alpha"))
       expect(view.captureCharFrame().indexOf("beta")).toBeLessThan(view.captureCharFrame().indexOf("alpha"))
       setSessionID("session-b")
-      await view.waitForFrame((frame) => frame.includes("Skills (1 loaded · 1 visible)") && normalizeDots(frame).includes("• alpha") && !normalizeDots(frame).includes("• beta"))
-      expect(normalizeDots(view.captureCharFrame())).not.toContain("• beta")
+      await waitUntil(view, () => rowDotState(view, "skills-panel.alpha") === "used" && !view.captureCharFrame().includes("beta"))
+      expect(view.captureCharFrame()).not.toContain("beta")
       setSessionID("session-a")
-      await view.waitForFrame((frame) => frame.includes("Skills (1 loaded · 1 visible)") && normalizeDots(frame).includes("• beta"))
+      await waitUntil(view, () => rowDotState(view, "skills-panel.beta") === "used" && rowIsIdle(view, "skills-panel.alpha"))
       expect(calls).toEqual(["session-a", "session-b"])
     } finally {
       cleanup()
@@ -1390,25 +1596,22 @@ test("compaction invalidates a slow old-stage backfill but keeps a new load arri
     on: (name, callback) => { events.set(name, callback); return () => events.delete(name) },
   })
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) => frame.includes("Skills (1 loaded · 0 visible)"))
+    await waitUntil(view, () => rowIsLoaded(view, "skills-panel.alpha"))
     const compaction = { id: "msg_compact", type: "compaction", status: "completed" }
     setMessages([...messages(), compaction])
     events.get("session.compaction.ended")!({ data: { sessionID: "session-1" } })
-    await view.waitForFrame((frame) => frame.includes("Skills (0 loaded · 0 visible)"))
-    expect(view.captureCharFrame()).not.toContain("• alpha")
+    await waitUntil(view, () => view.renderer.root.findDescendantById("skills-panel.alpha") === undefined)
     oldRead.resolve({ data: [{ type: "skill", skill: "alpha" }], cursor: { next: "stale-page" } })
     await Bun.sleep(0)
     await view.flush()
-    expect(view.captureCharFrame()).toContain("Skills (0 loaded · 0 visible)")
-    expect(view.captureCharFrame()).not.toContain("• alpha")
+    expect(view.captureCharFrame()).not.toContain("alpha")
     setMessages([...messages(), { id: "msg_new", type: "user", skills: [{ id: "beta" }] }])
-    await view.waitForFrame((frame) => frame.includes("Skills (1 loaded · 0 visible)"))
+    await waitUntil(view, () => rowIsLoaded(view, "skills-panel.beta"))
     // The replacement read began before this new attachment: its commit must not lose it.
     newRead.resolve({ data: [compaction], cursor: {} })
     await Bun.sleep(0)
     await view.flush()
-    expect(view.captureCharFrame()).toContain("Skills (1 loaded · 0 visible)")
-    expect(normalizeDots(view.captureCharFrame())).toContain("• beta")
+    expect(rowIsLoaded(view, "skills-panel.beta")).toBe(true)
     expect(view.captureCharFrame()).not.toContain("alpha")
     expect(calls).toBe(2)
   })
@@ -1433,22 +1636,20 @@ test("a successful compaction in an inactive session removes only that session's
     get sessionID() { return sessionID() },
   }), { width: 60, height: 12 })
   try {
-    await view.waitForFrame((frame) => frame.includes("Skills (1 loaded · 0 visible)"))
+    await waitUntil(view, () => rowDotState(view, "skills-panel.alpha") === "used")
     setSessionID("session-b")
-    await view.waitForFrame((frame) => frame.includes("Skills (1 loaded · 0 visible)"))
+    await waitUntil(view, () => rowDotState(view, "skills-panel.alpha") === "used")
     await Bun.sleep(0)
     setSessionID("session-a")
     setCompacted(true)
     events.get("session.compaction.ended")!({ data: { sessionID: "session-b" } })
     await view.flush()
-    expect(view.captureCharFrame()).toContain("Skills (1 loaded · 0 visible)")
-    expect(normalizeDots(view.captureCharFrame())).toContain("• alpha")
+    expect(rowDotState(view, "skills-panel.alpha")).toBe("used")
     setSessionID("session-b")
-    await view.waitForFrame((frame) => frame.includes("Skills (0 loaded · 0 visible)"))
+    await view.waitForFrame((frame) => !frame.includes("alpha"))
     expect(view.captureCharFrame()).not.toContain("alpha")
     setSessionID("session-a")
-    await view.waitForFrame((frame) => frame.includes("Skills (1 loaded · 0 visible)"))
-    expect(normalizeDots(view.captureCharFrame())).toContain("• alpha")
+    await waitUntil(view, () => rowDotState(view, "skills-panel.alpha") === "used")
   } finally {
     cleanup()
     view.renderer.destroy()
@@ -1475,7 +1676,7 @@ test("late successful discovery cannot update an unloaded plugin", async () => {
   } finally { view.renderer.destroy() }
 })
 
-test("sidebar shows only skill IDs and always-on counts without token labels", async () => {
+test("sidebar shows skill rows with badge counts and sources but no meta row or token column", async () => {
   const renders: ((input: { sessionID: string }) => any)[] = []
   const alpha = { id: "alpha", name: "alpha", description: "Alpha does things.", content: "" }
   const beta = { id: "beta", name: "beta", description: undefined, content: "" }
@@ -1496,28 +1697,35 @@ test("sidebar shows only skill IDs and always-on counts without token labels", a
   try {
     await view.waitForFrame((frame) => frame.includes("alpha"))
     const frame = view.captureCharFrame()
-    expect(frame).toContain("▼ Skills (0 loaded · 1 visible)")
-    expect(frame).not.toContain(" tok")
+    expect(frame).toContain("MCP  0")
+    expect(frame).toContain("SKILL  1")
+    expect(frame).not.toContain(" est.")
     expect(frame).not.toContain("~")
-    // The trailing █ belongs to the test wrapper's scrollbar, not panel content.
-    const alphaRow = frame.split("\n").find((line) => line.includes("alpha"))!
-    expect(alphaRow.replace(/█+$/, "").trimEnd()).toBe("• alpha")
+    // The meta row and per-row token estimate column are removed entirely.
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
+    expect(view.renderer.root.findDescendantById("skills-panel.alpha.tokens")).toBeUndefined()
+    const headerLine = frame.split("\n")[0]
+    // The badge count is the single metric on the header row; no old parenthesis form remains.
+    expect(headerLine).not.toContain("(")
+    const row = nodeOf(view, "skills-panel.alpha")
+    expect(row.height).toBe(1)
+    expect(cell(view, "skills-panel.alpha.source")).toBe("ext")
     // Host-excluded skills do not appear in the panel or its visible count.
     expect(frame).not.toContain("beta")
     expect(frame).not.toContain("gamma")
-    await view.mockMouse.click(4, 0)
-    await view.waitForFrame((frame) => frame.includes("▶ Skills"))
+    await clickNode(view, "mcp-skill-bar.toggle")
+    await view.waitForFrame((frame) => frame.includes("▶"))
     const collapsed = view.captureCharFrame()
-    expect(collapsed).toContain("▶ Skills (0 loaded · 1 visible)")
-    expect(collapsed).not.toContain(" tok")
-    expect(collapsed).not.toContain("~")
+    expect(collapsed).not.toContain("alpha")
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
+    expect(collapsed).not.toContain(" est.")
   } finally {
     cleanup()
     view.renderer.destroy()
   }
 })
 
-test("expanded and collapsed headers show full loaded and visible counts at the host sidebar width", async () => {
+test("expanded skill list keeps ten rows and a single-line badge header across resizes, and collapse hides the panel", async () => {
   let render!: (input: { sessionID: string }) => any
   const skills = Array.from({ length: 11 }, (_, index) => ({
     id: `skill-${index}`, name: `Skill ${index}`, description: "x".repeat(350), content: "",
@@ -1529,7 +1737,7 @@ test("expanded and collapsed headers show full loaded and visible counts at the 
   })) as () => void
   // The host's 42 columns leave 37 for the panel after its padding and slot gutter.
   const view = await testRender(() => (
-    <box width="100%" height={12} paddingLeft={2} paddingRight={2}>
+    <box width="100%" height={14} paddingLeft={2} paddingRight={2}>
       <scrollbox verticalScrollbarOptions={{ position: "absolute", right: 0, width: 1 }}>
         <box flexShrink={0} paddingRight={1}>{render({ sessionID: "session-1" })}</box>
       </scrollbox>
@@ -1537,21 +1745,42 @@ test("expanded and collapsed headers show full loaded and visible counts at the 
   ), { width: 42, height: 16 })
   try {
     await view.waitForFrame((frame) => frame.includes("Skill 0"))
-    // Exclude the host's right padding and absolute scrollbar cell.
-    const expanded = view.captureCharFrame().split("\n")[0].slice(2, 39).trimEnd()
-    expect(expanded).toBe("▼ Skills (3 loaded · 11 visible)")
-    await view.mockMouse.click(4, 0)
-    await view.flush()
-    const header = view.captureCharFrame().split("\n")[0].slice(2, 39).trimEnd()
-    expect(header).toBe("▶ Skills (3 loaded · 11 visible)")
+    const headerNode = nodeOf(view, "mcp-skill-bar.header")
+    expect(headerNode.height).toBe(1)
+    const gapNode = nodeOf(view, "mcp-skill-bar.gap")
+    const firstRow = nodeOf(view, "skills-panel.skill-0")
+    expect(gapNode.height).toBe(1)
+    expect(gapNode.y).toBe(headerNode.y + 1)
+    expect(firstRow.y).toBe(headerNode.y + 2)
+    expect(view.captureCharFrame().split("\n")[headerNode.y + 1].trim()).toBe("")
+    expect(cell(view, "mcp-skill-bar.tab-skill.count")).toBe("11")
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
+    expect(view.renderer.root.findDescendantById("skills-panel.skill-0.tokens")).toBeUndefined()
+    // Three loaded skills pin first; the remaining seven visible rows are followed by "more".
+    expect(view.captureCharFrame()).toContain("1 more")
+    expect(view.captureCharFrame()).not.toContain("Skill 9")
+    await clickNode(view, "mcp-skill-bar.toggle")
+    await view.waitForFrame((frame) => frame.includes("▶"))
+    expect(nodeOf(view, "mcp-skill-bar.header").height).toBe(1)
+    expect(view.renderer.root.findDescendantById("mcp-skill-bar.gap")).toBeUndefined()
+    expect(view.captureCharFrame().split("\n").slice(nodeOf(view, "mcp-skill-bar.header").y + 1).join("").trim()).toBe("")
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
+    expect(view.captureCharFrame()).not.toContain("Skill 0")
+    await clickNode(view, "mcp-skill-bar.toggle")
+    await view.waitForFrame((frame) => frame.includes("▼") && frame.includes("Skill 0"))
     for (const width of [30, 26, 70, 42]) {
       view.resize(width, 16)
       await view.flush()
-      const narrow = view.captureCharFrame().split("\n")[0].slice(2, width - 3).trimEnd()
-      expect(narrow).toMatch(/^▶ Skills /)
-      expect(narrow).not.toContain(" tok")
-      if (width < 42) expect(narrow).toBe("▶ Skills (3/11)")
-      else expect(narrow).toContain("(3 loaded · 11 visible)")
+      const header = nodeOf(view, "mcp-skill-bar.header")
+      expect(header.height).toBe(1)
+      const layout = computeHeaderLayout({ width: header.width, switchOn: true, mcpCount: 0, skillCount: 11 })
+      expect(layout.tier).toBe(width === 70 || width === 42 ? "wide" : "minimal")
+      expect(view.renderer.root.findDescendantById("mcp-skill-bar.tab-skill") === undefined).toBe(!layout.showSkillTab)
+      expect(view.renderer.root.findDescendantById("mcp-skill-bar.tab-skill.count") === undefined).toBe(!layout.showCount)
+      expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
+      expect(view.renderer.root.findDescendantById("skills-panel.skill-0.tokens")).toBeUndefined()
+      expect(view.captureCharFrame()).not.toContain(" est.")
+      expect(view.captureCharFrame()).not.toContain("~")
     }
   } finally {
     cleanup()
@@ -1559,56 +1788,83 @@ test("expanded and collapsed headers show full loaded and visible counts at the 
   }
 })
 
-test.each(["model", "registered", "loaded"] as const)("%s counts compact within their allocated width, preserving tokens and restoring full text", async (scope) => {
+test("expanded bar leaves one blank row between header and first content row on both tabs, collapsed stays one row", async () => {
+  const context = makeContext({
+    skills: () => [{ id: "one", name: "One", description: "One" }],
+    mcpServers: () => [{ name: "srv", status: { status: "connected" } }],
+    prefs: { activeTab: "skill", collapsed: false },
+  })
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes("• One"))
+    const header = nodeOf(view, "mcp-skill-bar.header")
+    const gap = nodeOf(view, "mcp-skill-bar.gap")
+    expect(header.height).toBe(1)
+    expect(gap.height).toBe(1)
+    expect(gap.y).toBe(header.y + 1)
+    expect(nodeOf(view, "skills-panel.one").y).toBe(header.y + 2)
+    expect(view.captureCharFrame().split("\n")[header.y + 1].trim()).toBe("")
+
+    await clickNode(view, "mcp-skill-bar.tab-mcp")
+    await view.waitForFrame((frame) => frame.includes("srv"))
+    expect(nodeOf(view, "mcp-skill-bar.gap").y).toBe(header.y + 1)
+    expect(nodeOf(view, "mcp-panel.srv").y).toBe(header.y + 2)
+
+    await clickNode(view, "mcp-skill-bar.toggle")
+    await view.waitForFrame((frame) => frame.includes("▶"))
+    expect(view.renderer.root.findDescendantById("mcp-skill-bar.gap")).toBeUndefined()
+    expect(nodeOf(view, "mcp-skill-bar.header").height).toBe(1)
+    expect(view.captureCharFrame().split("\n").slice(header.y + 1).join("").trim()).toBe("")
+  }, { width: 60, height: 12 })
+})
+
+test.each(["model", "registered", "loaded"] as const)("%s scope controls sidebar rows and badge count without meta or token columns", async (scope) => {
   const skills = Array.from({ length: 12 }, (_, index) => ({
     id: `skill-${index}`, name: `Skill ${index}`, description: "Test", autoinvoke: index !== 11, path: "/builtin/test.md", content: "x".repeat(index === 0 ? 72400 : 800),
   }))
-  const [messages, setMessages] = createSignal([0, 1, 2].map((index) => ({ type: "skill", skill: skills[index].id })))
-  const [prefs, setPrefs] = createStore({ token: "load-delta", state: "on", collapsed: false, scope })
-  const context = makeContext({
-    skills: () => skills, messages,
-    storage: { store: () => [prefs, async (mutation: (draft: typeof prefs) => void) => { setPrefs(produce(mutation)) }] },
-  })
-  Object.assign(context.theme.text, { muted: RGBA.fromHex("#8aa68f") })
-  const count = scope === "registered" ? 12 : 11
-  const full = () => scope === "loaded" ? "(3 loaded)" : `(3 loaded · ${count} ${scope === "registered" ? "registered" : "visible"})`
-  const compact = () => scope === "loaded" ? "(3)" : `(3/${count})`
+  const messages = () => [0, 1, 2].map((index) => ({ type: "skill", skill: `skill-${index}` }))
+  const context = makeContext({ skills: () => skills, messages, settings: { scope, token: "listing", state: "on" } })
+  const expectedCount = scope === "registered" ? 12 : scope === "loaded" ? 3 : 11
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) => frame.includes(`Skills ${compact()}`) && frame.includes(" tok"))
-    expect(view.captureCharFrame().split("\n")[0]).not.toMatch(/\.\.\.|…/)
-    const span = view.captureSpans().lines[0].spans.find((span) => span.text.includes(compact()))!
-    expect(span.fg.equals(context.theme.text.muted)).toBe(true)
-    const total = view.renderer.root.findDescendantById("skills-panel.total-tokens")!
-    const tokenRight = total.x + total.width
-    await view.mockMouse.click(4, 0)
-    await view.waitForFrame((frame) => frame.includes(`▶ Skills ${compact()}`))
-    expect(total.x + total.width).toBe(tokenRight)
-    view.resize(60, 12)
-    await view.waitForFrame((frame) => frame.includes(`▶ Skills ${full()}`))
-    const counts = view.renderer.root.findDescendantById("skills-panel.header")!.getChildren()[2] as Renderable
-    const exactWidth = 60 - (counts.width - full().length)
-    view.resize(exactWidth, 12)
-    await view.waitForFrame((frame) => frame.includes(`▶ Skills ${full()}`))
-    view.resize(exactWidth - 1, 12)
-    await view.waitForFrame((frame) => frame.includes(`▶ Skills ${compact()}`))
-    setPrefs("token", "off")
-    await view.waitForFrame((frame) => frame.includes(`▶ Skills ${full()}`))
-    setPrefs("token", "load-delta")
-    await view.waitForFrame((frame) => frame.includes(`▶ Skills ${compact()}`))
-    view.resize(30, 12)
-    await view.waitForFrame((frame) => frame.includes(`▶ Skills ${compact()}`))
-    setPrefs("state", "off")
-    await view.flush()
-    expect(view.captureCharFrame().split("\n")[0]).not.toContain("(")
-    expect(view.captureCharFrame()).toContain(" tok")
-    setPrefs("state", "on")
-    await view.waitForFrame((frame) => frame.includes(`▶ Skills ${compact()}`))
-    setMessages(skills.slice(0, 10).map((skill) => ({ type: "skill", skill: skill.id })))
-    await view.waitForFrame((frame) => frame.includes(scope === "loaded" ? "Skills (10)" : `Skills (10/${count})`))
-    view.resize(42, 12)
-    setPrefs("token", "off")
-    await view.waitForFrame((frame) => frame.includes(scope === "loaded" ? "(10 loaded)" : `(10 loaded · ${count} ${scope === "registered" ? "registered" : "visible"})`))
-  }, { width: 30 })
+    await view.waitForFrame((frame) => frame.includes("Skill 0"))
+    await view.waitForFrame(() => cell(view, "mcp-skill-bar.tab-skill.count") === String(expectedCount))
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
+    for (const skill of skills) expect(view.renderer.root.findDescendantById(`skills-panel.${skill.id}.tokens`)).toBeUndefined()
+    const frame = view.captureCharFrame()
+    expect(frame).not.toContain(" est.")
+    expect(frame).not.toContain("~")
+    if (scope === "loaded") {
+      for (const index of [0, 1, 2]) {
+        expect(frame).toContain(`Skill ${index}`)
+        expect(rowIsLoaded(view, `skills-panel.skill-${index}`)).toBe(true)
+      }
+      expect(frame).not.toContain("Skill 3")
+      expect(frame).not.toContain("more")
+    } else {
+      // Loaded rows pin first, then the remaining rows sort by name: Skill 10 sorts before Skill 3.
+      for (const index of [0, 1, 2]) {
+        expect(frame).toContain(`Skill ${index}`)
+        expect(rowIsLoaded(view, `skills-panel.skill-${index}`)).toBe(true)
+      }
+      for (const index of [10, 3]) {
+        expect(frame).toContain(`Skill ${index}`)
+        expect(rowIsIdle(view, `skills-panel.skill-${index}`)).toBe(true)
+      }
+      expect(frame).not.toContain("Skill 9")
+      expect(frame).toContain("more")
+    }
+  }, { width: 60, height: 14 })
+  // Narrow sidebars degrade to the minimal tier: labels stay, icon and counts disappear.
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes("Skill 0"))
+    const header = nodeOf(view, "mcp-skill-bar.header")
+    const layout = computeHeaderLayout({ width: header.width, switchOn: true, mcpCount: 0, skillCount: expectedCount })
+    expect(layout.tier).toBe("minimal")
+    expect(layout.showCount).toBe(false)
+    expect(view.renderer.root.findDescendantById("mcp-skill-bar.tab-skill.count")).toBeUndefined()
+    expect(view.captureCharFrame()).toContain("SKILL")
+    expect(view.captureCharFrame()).not.toContain("\u{29C9}")
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
+  }, { width: 22 })
 })
 
 test("skill rows and counts stay clear of an absolute scrollbar without shifting when it appears", async () => {
@@ -1639,19 +1895,25 @@ test("skill rows and counts stay clear of an absolute scrollbar without shifting
   ), { width: 42, height: 16 })
   try {
     await view.waitForFrame((frame) => frame.includes("Skill 0"))
-    const before = view.captureCharFrame().split("\n")[0].slice(2, 39)
-    expect(before).toContain("Skills (0 loaded · 11 visible)")
-    const rowBefore = view.captureCharFrame().split("\n")[1].slice(2, 39)
+    const lineAt = (y: number) => sliceColumns(view.captureCharFrame().split("\n")[y], 2, 37)
+    const headerBefore = lineAt(nodeOf(view, "mcp-skill-bar.header").y)
+    expect(headerBefore).toContain("\u{29C9} MCP")
+    expect(headerBefore).toContain("\u{2756} SKILL")
+    expect(cell(view, "mcp-skill-bar.tab-skill.count")).toBe("11")
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
+    const rowNode = nodeOf(view, `skills-panel.${skills[0].id}`)
+    const rowBefore = lineAt(rowNode.y)
     expect(scrollbox.verticalScrollBar.visible).toBe(false)
     setOverflow(true)
     await view.flush()
-    const after = view.captureCharFrame().split("\n")[0].slice(2, 39)
+    const after = lineAt(nodeOf(view, "mcp-skill-bar.header").y)
     expect(scrollbox.verticalScrollBar.visible).toBe(true)
-    expect(after).toContain("Skills (0 loaded · 11 visible)")
-    expect(after.trimEnd()).toBe(before.trimEnd())
-    const row = view.captureCharFrame().split("\n")[1].slice(2, 39)
+    expect(after.trimEnd()).toBe(headerBefore.trimEnd())
+    const row = lineAt(rowNode.y)
     expect(row.trimEnd()).toBe(rowBefore.trimEnd())
-    expect(row.trimEnd()).toBe(`• ${skills[0].name}`)
+    expect(row.trimStart()).toStartWith(`• ${skills[0].name}`)
+    expect(row).toContain("ext")
+    expect(row.trimEnd().length).toBeLessThanOrEqual(36)
   } finally {
     cleanup()
     view.renderer.destroy()
@@ -1680,14 +1942,16 @@ test.each([
     for (const width of [42, 26, 70, 42]) {
       view.resize(width, 16)
       await view.flush()
-      const row = view.captureCharFrame().split("\n")[1].replace(/█+$/, "").trimEnd()
+      const rowNode = nodeOf(view, `skills-panel.${id}`)
+      const lines = view.captureCharFrame().split("\n")
+      const row = lines[rowNode.y].replace(/█+$/, "").trimEnd()
       expect(row).not.toContain(id)
       expect(row).toMatch(/\.\.\.|…/)
       expect(row.trimStart()).toMatch(/^• /)
       expect(row).not.toContain(" tok")
-      expect(view.captureCharFrame().split("\n").slice(2).join("\n").trim()).toBe("")
+      expect(lines.slice(rowNode.y + 1).join("\n").trim()).toBe("")
     }
-    await view.mockMouse.click(4, 1)
+    await clickNode(view, `skills-panel.${id}`)
     expect(dialogShown).toBe(1)
   } finally {
     cleanup()
@@ -1744,8 +2008,8 @@ test("host catalog updates add and remove skills in a stable slot without anothe
     available = []
     events.get("skill.updated")!({ location, data: {} })
     await view.waitForFrame((frame) => frame.includes("No skills registered"))
-    expect(view.captureCharFrame()).toContain("▼ Skills (0 loaded · 0 visible)")
-    expect(view.captureCharFrame()).not.toContain(" tok")
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
+    expect(view.captureCharFrame()).not.toContain(" est.")
     expect(view.captureCharFrame()).not.toContain("unrelated")
   }, { width: 50 })
 })
@@ -1826,7 +2090,7 @@ test("unloaded visible skills stay black or white when theme text matches the lo
   const highlight = RGBA.fromHex("#3b7dd8")
   const muted = RGBA.fromHex("#8b949e")
   const context = makeContext({
-    prefs: { scope: "registered", token: "listing" },
+    settings: { scope: "registered", token: "listing" },
     skills: () => [
       { id: "alpha", name: "Alpha", description: "Visible" },
       { id: "beta", name: "Beta", description: "Loaded" },
@@ -1855,17 +2119,18 @@ test("unloaded visible skills stay black or white when theme text matches the lo
         const spans = view.captureSpans().lines[row.y].spans
         expect(spans.find((span) => span.text.includes(name))!.fg.equals(color)).toBe(true)
         expect(spans.find((span) => isDotText(span.text))!.fg.equals(dotColor)).toBe(true)
-        expect(spans.find((span) => span.text.includes("tok"))!.fg.equals(muted)).toBe(true)
+        expect(cell(view, `skills-panel.${id}.source`)).toBe("ext")
+        const sourceSpan = spans.find((span) => span.text.includes("ext"))!
+        expect(sourceSpan.fg.equals(muted)).toBe(true)
       }
       const header = view.captureSpans().lines[0].spans
-      expect(header.find((span) => span.text.includes("Skills"))!.fg.equals(normal)).toBe(true)
       expect(header.find((span) => span.text.includes("▼"))!.fg.equals(normal)).toBe(true)
-      expect(header.find((span) => span.text.includes("registered"))!.fg.equals(muted)).toBe(true)
+      expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
     }
   }, { width: 70 })
 })
 
-test("loaded rows match the theme picker selection, not accent or agent colors; header counts stay muted", async () => {
+test("loaded rows match the theme picker selection, not accent or agent colors; the panel has no count meta row", async () => {
   const orange = RGBA.fromHex("#fab283") // opencode dark primary highlight
   const blue = RGBA.fromHex("#3b7dd8") // opencode light primary highlight
   const [color, setColor] = createSignal(orange)
@@ -1881,7 +2146,7 @@ test("loaded rows match the theme picker selection, not accent or agent colors; 
   const theme = context.theme
   Object.defineProperty(context, "theme", { get: () => ({
     ...theme,
-    hue: { ...theme.hue, accent: { 200: RGBA.fromHex("#9d7cd8") } },
+    hue: { ...theme.hue, accent: { ...theme.hue.accent, 200: RGBA.fromHex("#9d7cd8") } },
     categorical: [{ 200: agentColor() }, { 200: RGBA.fromHex("#d68c27") }],
     // Dialog-specific selection overrides must win over base hues/tokens.
     surface: () => ({
@@ -1898,22 +2163,16 @@ test("loaded rows match the theme picker selection, not accent or agent colors; 
     const foreground = (text: string) => view.captureSpans().lines.flatMap((line) => line.spans)
       .find((span) => span.text.includes(text))!.fg
     await view.waitForFrame((frame) => frame.includes("alpha") && frame.includes("beta"))
-    expect(foreground("Skills").equals(white)).toBe(true)
     expect(foreground("▼").equals(white)).toBe(true)
-    expect(view.captureCharFrame()).toContain("Skills (1 loaded · 2 visible)")
-    expect(foreground("(").equals(context.theme.text.muted)).toBe(true)
-    expect(foreground("1 loaded · 2 visible").equals(context.theme.text.muted)).toBe(true)
     expect(foreground("beta").equals(white)).toBe(true)
-    const usedDotColor = () => view.captureSpans().lines[1].spans.find((span) => isDotText(span.text))!.fg
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
+    const usedDotColor = () => view.captureSpans().lines[nodeOf(view, "skills-panel.beta").y].spans.find((span) => isDotText(span.text))!.fg
     const usedBlue = RGBA.fromHex(USED_COLOR)
     expect(usedDotColor().equals(usedBlue)).toBe(true)
     expect(foreground("alpha").equals(white)).toBe(true)
     setColor(blue)
     await view.flush()
-    expect(foreground("Skills").equals(RGBA.fromHex("#000000"))).toBe(true)
     expect(foreground("▼").equals(RGBA.fromHex("#000000"))).toBe(true)
-    expect(foreground("(").equals(context.theme.text.muted)).toBe(true)
-    expect(foreground("1 loaded · 2 visible").equals(context.theme.text.muted)).toBe(true)
     expect(foreground("beta").equals(RGBA.fromHex("#000000"))).toBe(true)
     expect(usedDotColor().equals(usedBlue)).toBe(true)
     expect(foreground("alpha").equals(RGBA.fromHex("#000000"))).toBe(true)
@@ -1921,19 +2180,16 @@ test("loaded rows match the theme picker selection, not accent or agent colors; 
     await view.flush()
     expect(foreground("beta").equals(RGBA.fromHex("#000000"))).toBe(true)
     expect(usedDotColor().equals(usedBlue)).toBe(true)
-    await view.mockMouse.click(4, 0)
-    await view.waitForFrame((frame) => frame.includes("▶ Skills (1 loaded · 2 visible)"))
-    expect(foreground("Skills").equals(RGBA.fromHex("#000000"))).toBe(true)
+    await clickNode(view, "mcp-skill-bar.toggle")
+    await view.waitForFrame((frame) => frame.includes("▶"))
     expect(foreground("▶").equals(RGBA.fromHex("#000000"))).toBe(true)
-    const header = view.captureSpans().lines[0].spans
-    expect(foreground("(").equals(context.theme.text.muted)).toBe(true)
-    expect(header.some((span) => span.text.includes("(1 loaded · 2 visible)") && span.fg.equals(context.theme.text.muted))).toBe(true)
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
     setColor(orange)
     await view.flush()
-    expect(foreground("Skills").equals(white)).toBe(true)
     expect(foreground("▶").equals(white)).toBe(true)
-    expect(foreground("(").equals(context.theme.text.muted)).toBe(true)
-    expect(foreground("1 loaded · 2 visible").equals(context.theme.text.muted)).toBe(true)
+    await clickNode(view, "mcp-skill-bar.toggle")
+    await view.waitForFrame((frame) => frame.includes("▼") && frame.includes("beta"))
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
   }, { width: 50 })
 })
 
@@ -1953,11 +2209,12 @@ test("same-name skills share one label; only the loaded ID is colored and the pr
     await view.waitForFrame((frame) => (frame.match(/Review/g) ?? []).length === 2)
     const rows = view.captureSpans().lines.flatMap((line) => line.spans).filter((span) => span.text.includes("Review"))
     expect(rows.map((row) => row.fg.equals(white))).toEqual([true, true])
-    await view.mockMouse.click(4, 0)
-    await view.waitForFrame((frame) => frame.includes("▶ Skills (1 loaded · 2 visible)"))
-    await view.mockMouse.click(4, 0)
-    await view.waitForFrame((frame) => frame.includes("▼ Skills (1 loaded · 2 visible)"))
-    await view.mockMouse.click(4, 1)
+    await clickNode(view, "mcp-skill-bar.toggle")
+    await view.waitForFrame((frame) => frame.includes("▶"))
+    expect(view.captureCharFrame()).not.toContain("Review")
+    await clickNode(view, "mcp-skill-bar.toggle")
+    await waitUntil(view, () => view.captureCharFrame().includes("▼") && rowDotState(view, "skills-panel.two") === "used" && rowIsIdle(view, "skills-panel.one"))
+    await clickNode(view, "skills-panel.two")
     const dialogView = await testRender(() => dialogRender(), { width: 60, height: 16 })
     try {
       await waitForMarkdown(dialogView)
@@ -1998,6 +2255,7 @@ test("successful hidden loads retain one highlighted row per loaded ID, even aft
     skills: () => available,
     agents: () => [{ id: "build", permissions: [{ action: "skill", resource: "denied", effect: "deny" }] }],
     messages,
+    settings: { visibleSkills: 5 },
     messageList: async () => ({ data: [...history, ...messages()].reverse(), cursor: {} }),
   })
   Object.assign(context.theme.background.action.primary, { focused: purple })
@@ -2009,54 +2267,60 @@ test("successful hidden loads retain one highlighted row per loaded ID, even aft
     const moreRow = view.captureCharFrame().split("\n").findIndex((line) => line.includes("2 more"))
     const more = view.renderer.root.findDescendantById("skills-panel.more")!
     if (moreRow !== more.y) throw new Error("more row mismatch " + moreRow + " " + more.y)
-    await view.mockMouse.click(4, moreRow)
+    await clickNode(view, "skills-panel.more")
     await view.waitForFrame((next) => next.includes("no-description") && normalizeDots(next).includes("• visible"))
     const frame = view.captureCharFrame()
-    const highlightedRows = () => view.captureSpans().lines.slice(1)
+    const rowLines = () => view.captureSpans().lines.slice(nodeOf(view, "mcp-skill-bar.header").y + 1)
+    const highlightedRows = () => rowLines()
       .filter((line) => line.spans.some((span) => isDotText(span.text) && span.fg.equals(purple)))
-    const mutedRows = () => view.captureSpans().lines.slice(1)
+    const mutedRows = () => rowLines()
       .filter((line) => line.spans.some((span) => isDotText(span.text) && span.fg.equals(context.theme.text.muted)))
-    expect(normalizeDots(frame).split("\n").map((line) => line.trim()).filter((line) => line.startsWith("•"))).toEqual([
-      "• loaded", "• another-project-id", "• denied", "• disabled", "• manual-name", "• no-description", "• visible",
-    ])
-    expect((frame.split("\n").slice(1).join("\n").match(/visible/g) ?? []).length).toBe(1)
-    const rows = view.captureSpans().lines.slice(1).flatMap((line) => line.spans)
+    const rowOrder = () => ["loaded", "another-project-id", "denied", "disabled", "manual", "missing", "visible"]
+      .map((id) => view.renderer.root.findDescendantById(`skills-panel.${id}`))
+      .filter((node): node is Renderable => node !== undefined)
+      .toSorted((left, right) => left.y - right.y)
+      .map((node) => node.id.slice("skills-panel.".length))
+    expect(rowOrder()).toEqual(["loaded", "another-project-id", "denied", "disabled", "manual", "missing", "visible"])
+    expect((frame.split("\n").slice(3).join("\n").match(/visible/g) ?? []).length).toBe(1)
+    const rows = rowLines().flatMap((line) => line.spans)
     expect(rows.find((span) => span.text.includes("visible"))!.fg.equals(white)).toBe(true)
     expect(rows.find((span) => span.text.includes("loaded"))!.fg.equals(white)).toBe(true)
     expect(highlightedRows().length).toBe(0)
     expect(mutedRows().length).toBe(0)
     expect(frame).not.toContain("failed")
-    expect(frame).toContain("▼ Skills (6 loaded · 2 visible)")
-    await view.mockMouse.click(4, 0)
-    await view.waitForFrame((frame) => frame.includes("▶ Skills (6 loaded · 2 visible)"))
+    for (const id of ["loaded", "another-project-id", "denied", "disabled", "manual", "missing"]) {
+      expect(rowIsLoaded(view, `skills-panel.${id}`)).toBe(true)
+    }
+    expect(rowIsIdle(view, "skills-panel.visible")).toBe(true)
+    await clickNode(view, "mcp-skill-bar.toggle")
+    await view.waitForFrame((frame) => frame.includes("▶"))
     // Hiding a loaded skill changes visibility, never its load record.
     available = [visible, { ...loaded, autoinvoke: false }]
     context.data.location.skill.invalidate(context.location)
     await context.data.location.skill.sync(context.location)
     await view.flush()
-    expect(view.captureCharFrame()).toContain("Skills (6 loaded · 1 visible)")
+    expect(view.renderer.root.findDescendantById("skills-panel.visible")).toBeUndefined()
+    await clickNode(view, "mcp-skill-bar.toggle")
+    await waitUntil(view, () => rowIsLoaded(view, "skills-panel.loaded") && rowIsIdle(view, "skills-panel.visible"))
     available = [{ ...visible, autoinvoke: false }]
     context.data.location.skill.invalidate(context.location)
     await context.data.location.skill.sync(context.location)
-    await view.mockMouse.click(4, 0)
-    await view.waitForFrame((frame) => normalizeDots(frame).includes("• manual"))
-    expect(view.captureCharFrame()).toContain("▼ Skills (6 loaded · 0 visible)")
+    await view.flush()
+    await waitUntil(view, () => rowIsLoaded(view, "skills-panel.manual")
+      && view.renderer.root.findDescendantById("skills-panel.visible") === undefined)
     expect(highlightedRows().length).toBe(0)
     expect(mutedRows().length).toBe(0)
-    expect(normalizeDots(view.captureCharFrame())).not.toContain("• visible")
     expect(view.captureCharFrame()).not.toContain("No model-visible skills")
-    expect(view.captureCharFrame()).not.toContain(" tok")
     setMessages([...messages(), { id: "msg_compact", type: "compaction", status: "completed" }])
-    await view.waitForFrame((frame) => frame.includes("Skills (0 loaded · 0 visible)"))
-    expect(view.captureCharFrame()).toContain("No model-visible skills")
+    await view.waitForFrame((frame) => frame.includes("No model-visible skills"))
+    expect(view.renderer.root.findDescendantById("skills-panel.manual")).toBeUndefined()
     expect(highlightedRows().length).toBe(0)
     expect(mutedRows().length).toBe(0)
     setMessages([...messages(), { type: "user", skills: [{ id: "manual" }, { id: "manual" }] }])
-    await view.waitForFrame((frame) => frame.includes("Skills (1 loaded · 0 visible)"))
-    expect(normalizeDots(view.captureCharFrame())).toContain("• manual")
+    await waitUntil(view, () => rowIsLoaded(view, "skills-panel.manual")
+      && view.renderer.root.findDescendantById("skills-panel.visible") === undefined)
     expect(highlightedRows().length).toBe(0)
     expect(mutedRows().length).toBe(0)
-    expect(view.captureCharFrame()).not.toContain(" tok")
   }, { width: 60, height: 16 })
 })
 
@@ -2075,24 +2339,23 @@ test.each(["tool", "attachment", "direct"])("hidden skills appear only after a s
   Object.assign(context.theme.background.action.primary, { focused: purple })
   context.theme.text.muted = RGBA.fromHex("#8b949e")
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) => frame.includes("Skills (0 loaded · 0 visible)"))
+    await view.waitForFrame((frame) => frame.includes("No model-visible skills"))
     expect(view.captureCharFrame()).not.toContain("• Hidden")
     const success = source === "tool" ? tool("completed") : source === "attachment"
       ? { type: "user", skills: [{ id: skill.id }] } : { type: "skill", skill: skill.id }
     setMessages([...messages(), success, success])
-    await view.waitForFrame((frame) => normalizeDots(frame).includes("• Hidden"))
-    expect(view.captureCharFrame()).toContain("Skills (1 loaded · 0 visible)")
-    const row = view.captureSpans().lines[1].spans
+    await view.waitForFrame((frame) => normalizeDots(frame).includes("• Hidden") && !frame.includes("No model-visible skills"))
+    const row = view.captureSpans().lines[nodeOf(view, `skills-panel.${skill.id}`).y].spans
     const dotSpan = row.find((span) => isDotText(span.text))!
     if (SPINNER_FRAMES.some((frame) => dotSpan.text.includes(frame))) {
-      expect(dotSpan.fg.equals(white)).toBe(true)
+      expect(dotSpan.fg.equals(context.theme.text.feedback.success.base)).toBe(true)
     } else {
-      expect(dotSpan.text).toBe(USED_GLYPH)
+      expect(dotSpan.text).toBe("•")
       expect(dotSpan.fg.equals(RGBA.fromHex(USED_COLOR))).toBe(true)
     }
     expect(row.find((span) => span.text.includes(skill.name))!.fg.equals(white)).toBe(true)
     const before = JSON.stringify({ skill, messages: messages() })
-    await view.mockMouse.click(4, 1)
+    await clickNode(view, `skills-panel.${skill.id}`)
     const dialogView = await testRender(() => dialogRender(), { width: 60, height: 16 })
     try {
       await waitForMarkdown(dialogView)
@@ -2100,7 +2363,8 @@ test.each(["tool", "attachment", "direct"])("hidden skills appear only after a s
       expect(dialogView.captureCharFrame()).toContain(`path: ${skill.path}`)
     } finally { dialogView.renderer.destroy() }
     expect(JSON.stringify({ skill, messages: messages() })).toBe(before)
-    expect(view.captureCharFrame()).toContain("Skills (1 loaded · 0 visible)")
+    expect(view.captureCharFrame()).toContain("Hidden")
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
   })
 })
 
@@ -2116,20 +2380,16 @@ test("loaded counts only displayed rows while the registry is pending or the age
   await withPanel(context, async (view) => {
     try {
       await view.flush()
-      expect(view.captureCharFrame()).toContain("Skills (0 loaded · 0 visible)")
       expect(view.captureCharFrame()).toContain("Loading skills…")
-      expect(view.captureCharFrame()).not.toContain("• Manual")
+      expect(view.captureCharFrame()).not.toContain("Manual")
       pending.resolve()
-      await view.waitForFrame((frame) => frame.includes("Skills (1 loaded · 0 visible)"))
-      expect(normalizeDots(view.captureCharFrame())).toContain("• Manual")
+      await waitUntil(view, () => rowIsLoaded(view, "skills-panel.manual"))
       setAgentID("missing-agent")
       await view.flush()
-      expect(view.captureCharFrame()).toContain("Skills (0 loaded · 0 visible)")
       expect(view.captureCharFrame()).toContain("Agent unavailable: missing-agent")
       expect(view.captureCharFrame()).not.toContain("Manual")
       setAgentID("build")
-      await view.waitForFrame((frame) => frame.includes("Skills (1 loaded · 0 visible)"))
-      expect(normalizeDots(view.captureCharFrame())).toContain("• Manual")
+      await waitUntil(view, () => rowIsLoaded(view, "skills-panel.manual"))
     } finally { pending.resolve() }
   })
 })
@@ -2165,13 +2425,12 @@ test("host agent catalog permission changes update a stable slot without switchi
     await view.waitForFrame((frame) => frame.includes("Review"))
     setPermissions([{ action: "skill", resource: "review", effect: "deny" }])
     await view.flush()
-    expect(view.captureCharFrame()).toContain("Skills (0 loaded · 0 visible)")
-    expect(view.captureCharFrame()).not.toContain(" tok")
+    expect(view.captureCharFrame()).toContain("No model-visible skills")
     expect(view.captureCharFrame()).not.toContain("Review")
     setPermissions([{ action: "skill", resource: "review", effect: "ask" }])
     await view.flush()
     expect(view.captureCharFrame()).toContain("Review")
-    expect(view.captureCharFrame()).toContain("Skills (0 loaded · 1 visible)")
+    expect(view.captureCharFrame()).toContain("SKILL  1")
   }, { width: 50 })
 })
 
@@ -2193,7 +2452,7 @@ test.each([
   context.theme.text.base = RGBA.fromHex("#c9d1d9")
   await withPanel(context, async (view) => {
     await view.waitForFrame((frame) => frame.includes("• Stats"))
-    await view.mockMouse.click(4, 1)
+    await clickNode(view, "skills-panel.stats")
     const dialogView = await testRender(() => dialogRender(), { width: 100, height: 24 })
     try {
       await waitForMarkdown(dialogView)
@@ -2226,8 +2485,8 @@ test.each([
         expect(separatorSpans.every((span) => span.fg.equals(context.theme.text.muted) && (span.attributes & TextAttributes.ITALIC) !== 0)).toBe(true)
         expect(separatorSpans.reduce((width, span) => width + span.width, 0)).toBeLessThanOrEqual(separator.width * separator.height)
       }
-      expect(view.captureCharFrame()).toContain("Skills (0 loaded · 1 visible)")
       expect(view.captureCharFrame()).not.toContain("toks")
+      expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
     } finally { dialogView.renderer.destroy() }
   }, { width: 70, height: 24 })
 })
@@ -2245,7 +2504,7 @@ test.each([0, 1, 2] as const)("preview normalizes CRLF and stays read-only even 
   const context = makeContext({
     skills: () => [skill],
     session: () => session,
-    prefs: { preview: (["left-click", "middle-click", "right-click"] as const)[button], mention: "off" },
+    settings: { preview: (["left-click", "middle-click", "right-click"] as const)[button], mention: "off" },
     onDialogShow: (render) => { dialogRender = render },
   })
   Object.assign(context, { client: new Proxy(context.client, {
@@ -2258,7 +2517,7 @@ test.each([0, 1, 2] as const)("preview normalizes CRLF and stays read-only even 
   try {
     await withPanel(context, async (view) => {
       await view.waitForFrame((frame) => frame.includes("Review"))
-      await view.mockMouse.click(4, 1, button)
+      await clickNode(view, "skills-panel.review", button)
       const dialogView = await testRender(() => dialogRender(), { width: 70, height: 16 })
       try {
         await waitForMarkdown(dialogView)
@@ -2273,7 +2532,8 @@ test.each([0, 1, 2] as const)("preview normalizes CRLF and stays read-only even 
         expect(frame).not.toContain("\r")
         expect(readFileSync(path, "utf8")).toBe(raw)
         expect(JSON.stringify({ skill, session })).toBe(before)
-        expect(view.captureCharFrame()).toContain("Skills (0 loaded · 1 visible)")
+        expect(view.captureCharFrame()).toContain("Review")
+        expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
         expect(clientAccesses.every((key) => key === "message" || key === "file")).toBe(true)
       } finally { dialogView.renderer.destroy() }
     }, { width: 70, height: 16 })
@@ -2291,7 +2551,7 @@ test("preview Markdown exposes HTTP links through native renderer hit testing", 
   })
   await withPanel(context, async (view) => {
     await view.waitForFrame((frame) => frame.includes("Links"))
-    await view.mockMouse.click(4, 1)
+    await clickNode(view, "skills-panel.links")
     const dialogView = await testRender(() => dialogRender(), { width: 70, height: 16 })
     try {
       await waitForMarkdown(dialogView)
@@ -2311,10 +2571,10 @@ test.each([false, true])("Skills Sidebar groups clear setting labels without sea
     const command = context.keymap.commands().find((command) => command.id === "opencode-skills-mcp-tui.sider")!
     expect(command.slash).toEqual({ name: "skills-sidebar" })
     expect(command.palette).toBe(true)
-    expect(command.description).toBe("Configure the skills sidebar")
-    expect(command.title).toBe("Skills Sidebar")
+    expect(command.description).toBe("Configure the MCP & Skills sidebar")
+    expect(command.title).toBe("MCP & Skills Sidebar")
     host.open()
-    await view.waitForFrame((frame) => frame.includes("Skills Sidebar") && frame.includes("model-visible"))
+    await view.waitForFrame((frame) => frame.includes("Show sidebar") && frame.includes("model-visible"))
     const frame = view.captureCharFrame()
     expect(frame).not.toContain("Search")
     expect(view.renderer.root.findDescendantById("skills-sider.search")).toBeUndefined()
@@ -2322,9 +2582,11 @@ test.each([false, true])("Skills Sidebar groups clear setting labels without sea
     expect(frame).toContain("Mouse actions")
     const rows = frame.split("\n").map((line) => line.trim())
     expect(rows.filter((line) => ["Settings", "Sidebar Display", "Mouse actions"].includes(line))).toEqual(["Sidebar Display", "Mouse actions"])
-    expect(rows.slice(rows.indexOf("Sidebar Display") + 1, rows.indexOf("Sidebar Display") + 5).map((line) => line.split(/\s{2,}/)[0]))
-      .toEqual(["Show sidebar", "Display scope", "Token estimation", "Header counts"])
-    expect(frame).not.toMatch(/Skills Sider|Cursor Actions|Loaded total|\b(switch|state)\b/)
+    expect(rows.slice(rows.indexOf("Sidebar Display") + 1, rows.indexOf("Sidebar Display") + 4).map((line) => line.split(/\s{2,}/)[0]))
+      .toEqual(["Show sidebar", "Display scope", "Visible skills"])
+    expect(frame).not.toMatch(/Token estimation|Header counts|Skills Sider|Cursor Actions|Loaded total|\b(switch|state)\b/)
+    expect(view.renderer.root.findDescendantById("skills-sider.token")).toBeUndefined()
+    expect(view.renderer.root.findDescendantById("skills-sider.state")).toBeUndefined()
     expect(frame.split("\n").find((line) => line.includes("↑/↓"))!.indexOf("↑"))
       .toBe(frame.split("\n").find((line) => line.trim() === "Sidebar Display")!.indexOf("Sidebar Display"))
     for (const title of ["Sidebar Display", "Mouse actions"]) {
@@ -2333,9 +2595,12 @@ test.each([false, true])("Skills Sidebar groups clear setting labels without sea
     }
     expect(frame).not.toContain("ctrl+o")
     expect(frame).not.toContain("• One")
-    for (const [key, value] of [["Show sidebar", "on"], ["Display scope", "model-visible"], ["Token estimation", "off"], ["Header counts", "on"], ["Skill overview", "left-click"], ["Insert @mention", "right-click"]]) {
+    for (const [key, value] of [["Show sidebar", "on"], ["Display scope", "model-visible"], ["Visible skills", "10"], ["Skill overview", "left-click"], ["Insert @mention", "right-click"]]) {
       const row = frame.split("\n").find((line) => line.trim().startsWith(key))!
       expect(row.trimEnd().endsWith(value)).toBe(true)
+    }
+    for (const key of ["switch", "scope", "visibleSkills", "preview", "mention"]) {
+      expect(view.renderer.root.findDescendantById(`skills-sider.${key}`)).toBeDefined()
     }
     const switchRow = view.renderer.root.findDescendantById("skills-sider.switch")!
     const [label, value] = switchRow.getChildren()
@@ -2364,35 +2629,24 @@ test.each([false, true])("Skills Sidebar groups clear setting labels without sea
     host.open()
     await view.waitForFrame((frame) => /Skill overview\s+middle-click/.test(frame) && /Insert @mention\s+off/.test(frame))
     view.mockInput.pressKey("HOME")
-    for (let i = 0; i < 4; i++) view.mockInput.pressArrow("down")
+    for (let i = 0; i < 3; i++) view.mockInput.pressArrow("down")
     for (const label of ["right-click", "off", "left-click", "middle-click"]) {
       view.mockInput.pressEnter()
       await view.waitForFrame((frame) => new RegExp(`Skill overview\\s+${label}`).test(frame))
     }
     view.mockInput.pressArrow("left")
     await view.waitForFrame((frame) => /Skill overview\s+left-click/.test(frame))
-    await host.escape()
-    await host.change("token")
-    host.open()
-    await view.waitForFrame((frame) => /Token estimation\s+list entry/.test(frame))
-    // Preserve the requested four-mode order with both keyboard directions and Enter.
-    view.mockInput.pressKey("HOME")
+    // Removed options cannot be reached by cycling past the last row either.
+    view.mockInput.pressKey("END")
     view.mockInput.pressArrow("down")
-    view.mockInput.pressArrow("down")
-    for (const label of ["load cost", "total cost", "off", "list entry"]) {
-      view.mockInput.pressEnter()
-      await view.waitForFrame((frame) => frame.includes("Token estimation") && new RegExp(`Token estimation\\s+${label}`).test(frame))
-    }
-    view.mockInput.pressArrow("left")
-    await view.waitForFrame((frame) => /Token estimation\s+off/.test(frame))
-    view.mockInput.pressArrow("left")
-    await view.waitForFrame((frame) => /Token estimation\s+total cost/.test(frame))
-    view.mockInput.pressArrow("right")
-    view.mockInput.pressArrow("right")
-    await view.waitForFrame((frame) => /Token estimation\s+list entry/.test(frame))
+    await view.waitForFrame((frame) => /Show sidebar\s+on/.test(frame))
+    expect(view.captureCharFrame()).not.toMatch(/Token estimation|Header counts/)
     expect(view.captureCharFrame()).not.toContain("not implemented")
     await host.escape()
-    expect(view.captureCharFrame()).toContain(" tok")
+    await clickNode(view, "mcp-skill-bar.tab-skill")
+    await view.waitForFrame((frame) => frame.includes("• One"))
+    expect(view.renderer.root.findDescendantById("skills-panel.one.tokens")).toBeUndefined()
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
     expect(host.prompt.plainText).toBe("keep @file ")
     expect(host.submits()).toBe(0)
     expect(host.dispatches.every((id) => id === "opencode-skills-mcp-tui.sider")).toBe(true)
@@ -2400,7 +2654,7 @@ test.each([false, true])("Skills Sidebar groups clear setting labels without sea
 })
 
 test("setting conflicts stay red and uncommitted, without changing previously valid mouse buttons", async () => {
-  const [prefs, setPrefs] = createStore({ switch: "on", scope: "model", token: "off", state: "on", preview: "left-click", mention: "right-click", collapsed: false })
+  const [prefs, setPrefs] = createStore({ settingsVersion: 2, switch: "on", scope: "model", token: "off", state: "on", preview: "left-click", mention: "right-click", collapsed: false })
   const context = makeContext({ storage: { store: () => [prefs, async (change: (draft: typeof prefs) => void) => { setPrefs(produce(change)) }] } })
   await withSider(context, async (view, host) => {
     host.open()
@@ -2455,7 +2709,7 @@ test("setting conflicts stay red and uncommitted, without changing previously va
 
 test.each(["preview", "mention"] as const)("middle-click conflicts for %s stay uncommitted and dismissal retains both valid bindings", async (key) => {
   const initial = key === "preview" ? { preview: "left-click", mention: "middle-click" } : { preview: "middle-click", mention: "right-click" }
-  const [prefs, setPrefs] = createStore({ ...initial, switch: "on", scope: "model", token: "off", state: "on", collapsed: false })
+  const [prefs, setPrefs] = createStore({ ...initial, settingsVersion: 2, switch: "on", scope: "model", token: "off", state: "on", collapsed: false })
   const context = makeContext({ storage: { store: () => [prefs, async (change: (draft: typeof prefs) => void) => { setPrefs(produce(change)) }] } })
   await withSider(context, async (view, host) => {
     host.open()
@@ -2484,7 +2738,7 @@ test("settings hover uses the native selection highlight; press selects and rele
   const context = makeContext()
   await withSider(context, async (view, host) => {
     host.open()
-    await view.waitForFrame((frame) => frame.includes("Skills Sidebar"))
+    await view.waitForFrame((frame) => frame.includes("Show sidebar") && frame.includes("Display scope"))
     const scope = view.renderer.root.findDescendantById("skills-sider.scope")!
     const x = scope.x + scope.width - 4
     await view.mockMouse.moveTo(x, scope.y)
@@ -2496,46 +2750,53 @@ test("settings hover uses the native selection highlight; press selects and rele
     expect(view.captureCharFrame()).toContain("model-visible")
     await view.mockMouse.release(x, scope.y)
     await view.waitForFrame((frame) => /Display scope\s+registered/.test(frame))
-    const state = view.renderer.root.findDescendantById("skills-sider.state")!
-    await view.mockMouse.moveTo(state.x + 4, state.y)
+    const preview = view.renderer.root.findDescendantById("skills-sider.preview")!
+    await view.mockMouse.moveTo(preview.x + 4, preview.y)
     await view.flush()
-    expect(state.backgroundColor.equals(context.theme.background.action.primary.focused)).toBe(true)
+    expect(preview.backgroundColor.equals(context.theme.background.action.primary.focused)).toBe(true)
     expect(scope.backgroundColor.equals(context.theme.background.action.primary.focused)).toBe(false)
     view.mockInput.pressEnter()
-    await view.waitForFrame((frame) => /Header counts\s+off/.test(frame))
+    await view.waitForFrame((frame) => /Skill overview\s+middle-click/.test(frame))
     await host.escape()
-    expect(view.captureCharFrame()).toContain("Skills")
+    expect(view.captureCharFrame()).toContain("SKILL ")
     expect(view.captureCharFrame()).not.toContain("loaded")
     expect(host.prompt.plainText).toBe("keep @file ")
     expect(host.submits()).toBe(0)
   })
 })
 
-test("Header counts hides only header counts, preserving highlights and optional token totals", async () => {
+test("removed Header counts and Token estimation settings stay persisted but have no rows or sidebar output", async () => {
   const skill = { id: "one", name: "One", description: "One", path: "/builtin/one.md", content: "x".repeat(512) }
-  const estimate = tokenLabel(estimateSkillTokens(skill, "load-delta"))
   const context = makeContext({
     skills: () => [skill],
     messages: () => [{ type: "skill", skill: "one" }],
-    prefs: { token: "load-delta" },
+    settings: { token: "listing", state: "on" },
   })
   await withSider(context, async (view, host) => {
-    await view.waitForFrame((frame) => frame.includes("1 loaded") && frame.includes(estimate))
-    await host.change("state")
-    expect(view.captureCharFrame()).not.toContain("loaded")
-    expect(view.captureCharFrame()).toContain(estimate)
-    const row = view.captureSpans().lines.find((line) => line.spans.some((span) => span.text.includes("One")))!
+    await view.waitForFrame((frame) => frame.includes("One"))
+    // Sidebar shows loaded row highlight but neither meta row nor per-row token column.
+    const row = view.captureSpans().lines[nodeOf(view, "skills-panel.one").y]
     expect(row.spans.some((span) => span.text.includes("One") && span.fg.equals(white))).toBe(true)
-    await view.mockMouse.click(4, 0)
-    await view.waitForFrame((frame) => frame.includes("▶ Skills"))
-    expect(view.captureCharFrame()).toContain(estimate)
-    expect(view.captureCharFrame()).not.toContain("loaded")
-    await host.change("state")
-    await view.waitForFrame((frame) => frame.includes("1 loaded"))
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
+    expect(view.renderer.root.findDescendantById("skills-panel.one.tokens")).toBeUndefined()
+    expect(view.captureCharFrame()).not.toContain(" est.")
+    expect(view.captureCharFrame()).toContain("• One")
+    expect(rowDotState(view, "skills-panel.one")).toBe("used")
+    host.open()
+    await view.waitForFrame((frame) => frame.includes("Show sidebar"))
+    const frame = view.captureCharFrame()
+    expect(frame).not.toContain("Token estimation")
+    expect(frame).not.toContain("Header counts")
+    expect(view.renderer.root.findDescendantById("skills-sider.token")).toBeUndefined()
+    expect(view.renderer.root.findDescendantById("skills-sider.state")).toBeUndefined()
+    await host.escape()
+    await view.waitForFrame((frame) => frame.includes("One"))
+    expect(view.captureCharFrame()).not.toContain(" est.")
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
   })
 })
 
-test("Show sidebar only hides the panel; Display scope retains loaded IDs and current-stage compaction rules", async () => {
+test("Show sidebar hides only the SKILL tab and forces MCP; Display scope retains loaded IDs and compaction rules", async () => {
   const [messages, setMessages] = createSignal<any[]>([{ type: "user", skills: [{ id: "manual" }] }])
   const context = makeContext({
     skills: () => [
@@ -2547,33 +2808,48 @@ test("Show sidebar only hides the panel; Display scope retains loaded IDs and cu
   })
   context.theme.text.muted = RGBA.fromHex("#8b949e")
   await withSider(context, async (view, host) => {
-    await view.waitForFrame((frame) => frame.includes("Skills (1 loaded · 1 visible)"))
+    await waitUntil(view, () => rowIsLoaded(view, "skills-panel.manual") && rowIsIdle(view, "skills-panel.visible"))
     expect(view.captureCharFrame()).not.toContain("not-loaded")
     await host.change("scope", "enter")
     await view.waitForFrame((frame) => frame.includes("• No desc") && frame.includes("• Visible"))
-    expect(view.captureCharFrame()).toContain("Skills (1 loaded · 3 registered)")
+    expect(cell(view, "mcp-skill-bar.tab-skill.count")).toBe("3")
     await host.change("scope")
-    await view.waitForFrame((frame) => normalizeDots(frame).includes("• Manual") && !frame.includes("• Visible"))
-    expect(view.captureCharFrame()).toContain("Skills (1 loaded)")
+    await waitUntil(view, () => rowIsLoaded(view, "skills-panel.manual") && view.renderer.root.findDescendantById("skills-panel.visible") === undefined)
+    expect(cell(view, "mcp-skill-bar.tab-skill.count")).toBe("1")
     await host.change("switch")
-    expect(view.captureCharFrame()).not.toContain("Skills")
+    await view.flush()
+    expect(view.captureCharFrame()).not.toContain("SKILL ")
+    expect(view.captureCharFrame()).toContain("MCP  0")
+    expect(view.renderer.root.findDescendantById("mcp-skill-bar.tab-skill")).toBeUndefined()
+    expect(view.renderer.root.findDescendantById("mcp-skill-bar.tab-mcp")).toBeDefined()
+    expect(view.renderer.root.findDescendantById("mcp-skill-bar.manage")).toBeDefined()
+    expect(view.captureCharFrame()).toContain("No MCP servers configured")
     expect(host.prompt.plainText).toBe("keep @file ")
     setMessages([...messages(), { type: "skill", skill: "removed-definition" }])
     await host.change("switch", "left")
-    await view.waitForFrame((frame) => frame.includes("Skills (2 loaded)") && normalizeDots(frame).includes("• removed-definition"))
+    await view.waitForFrame((frame) => frame.includes("SKILL  2"))
+    // Re-enabling the label keeps the forced MCP tab until the user selects SKILL explicitly.
+    expect(view.renderer.root.findDescendantById("mcp-skill-bar.tab-skill")).toBeDefined()
+    expect(view.captureCharFrame()).toContain("No MCP servers configured")
+    expect(view.captureCharFrame()).not.toContain("• removed-definition")
+    await clickNode(view, "mcp-skill-bar.tab-skill")
+    await waitUntil(view, () => rowIsLoaded(view, "skills-panel.removed-definition") && rowIsLoaded(view, "skills-panel.manual"))
     const highlightedRows = () => view.captureSpans().lines.filter((line) => line.spans.some((span) => isDotText(span.text) && span.fg.equals(context.theme.surface("dialog").background.action.primary.focused)))
     expect(highlightedRows().length).toBe(0)
     setMessages([...messages(), { id: "compact", type: "compaction", status: "running" }])
     await view.flush()
-    expect(normalizeDots(view.captureCharFrame())).toContain("• Manual")
+    expect(rowIsLoaded(view, "skills-panel.manual")).toBe(true)
+    expect(rowIsLoaded(view, "skills-panel.removed-definition")).toBe(true)
     setMessages([...messages(), { id: "compact-failed", type: "compaction", status: "failed" }])
     await view.flush()
-    expect(view.captureCharFrame()).toContain("2 loaded")
+    expect(rowIsLoaded(view, "skills-panel.manual")).toBe(true)
+    expect(rowIsLoaded(view, "skills-panel.removed-definition")).toBe(true)
     setMessages([...messages(), { id: "compact-done", type: "compaction", status: "completed" }])
-    await view.waitForFrame((frame) => frame.includes("Skills (0 loaded)") && frame.includes("No skills loaded"))
+    await view.waitForFrame((frame) => frame.includes("No skills loaded") && !frame.includes("removed-definition"))
+    expect(cell(view, "mcp-skill-bar.tab-skill.count")).toBe("0")
     expect(highlightedRows().length).toBe(0)
     setMessages([...messages(), { type: "user", skills: [{ id: "manual" }] }])
-    await view.waitForFrame((frame) => frame.includes("Skills (1 loaded)") && normalizeDots(frame).includes("• Manual"))
+    await waitUntil(view, () => rowIsLoaded(view, "skills-panel.manual"))
     expect(highlightedRows().length).toBe(0)
     await host.change("scope", "left")
     await view.waitForFrame((frame) => normalizeDots(frame).includes("• Manual") && frame.includes("• Visible"))
@@ -2585,11 +2861,10 @@ test("Show sidebar only hides the panel; Display scope retains loaded IDs and cu
   })
 })
 
-test("loaded hidden skills are pinned; hidden rows use normal color while token values stay muted", async () => {
+test("loaded hidden skills are pinned; rows use normal color with muted sources and no token column", async () => {
   const [permissions, setPermissions] = createSignal<any[]>([{ action: "skill", resource: "denied", effect: "deny" }])
   const [muted, setMuted] = createSignal(RGBA.fromHex("#8b949e"))
   const [scope, setScope] = createSignal("registered")
-  const [token, setToken] = createSignal("listing")
   const skills = [
     { id: "manual", name: "Shared", description: "Manual", autoinvoke: false },
     { id: "loaded", name: "Zulu", description: "Loaded" },
@@ -2602,7 +2877,7 @@ test("loaded hidden skills are pinned; hidden rows use normal color while token 
     skills: () => skills, agents: () => [{ id: "build", permissions: permissions() }],
     messages: () => [{ type: "user", skills: [{ id: "manual" }, { id: "loaded" }] }],
     storage: { store: (_key: string, options: { initial: object }) => [
-      { ...options.initial, get scope() { return scope() }, get token() { return token() } }, async () => {},
+      { ...options.initial, settingsVersion: 2, visibleSkills: 5, get scope() { return scope() } }, async () => {},
     ] },
   })
   Object.assign(context.theme.background.action.primary, { focused: RGBA.fromHex("#fab283") })
@@ -2613,11 +2888,17 @@ test("loaded hidden skills are pinned; hidden rows use normal color while token 
       .toSorted((left, right) => left.y - right.y).map((row) => row.id.slice("skills-panel.".length))
     const spans = (id: string) => view.captureSpans().lines[node(id)!.y].spans.filter((span) => span.text.trim())
     const expectRowColors = (id: string) => {
-      const row = spans(id)
-      expect(row.filter((span) => !span.text.includes("tok")).every((span) => span.fg.equals(white))).toBe(true)
-      expect(row.filter((span) => span.text.includes("tok")).every((span) => span.fg.equals(muted()))).toBe(true)
+      const row = spans(id).filter((span) => !isDotText(span.text))
+      const source = cell(view, `skills-panel.${id}.source`)
+      expect(row.some((span) => span.text.trim() === source || span.text.includes(` ${source}`))).toBe(true)
+      const mutedSpans = row.filter((span) => span.text.includes(source))
+      const normalSpans = row.filter((span) => !mutedSpans.includes(span))
+      expect(normalSpans.every((span) => span.fg.equals(white))).toBe(true)
+      expect(mutedSpans.every((span) => span.fg.equals(muted()))).toBe(true)
     }
-    await view.waitForFrame((frame) => frame.includes("Skills (2 loaded · 6 registered)"))
+    await waitUntil(view, () => rowIsLoaded(view, "skills-panel.loaded")
+      && rowIsLoaded(view, "skills-panel.manual")
+      && view.captureCharFrame().includes("1 more"))
     const more = view.renderer.root.findDescendantById("skills-panel.more")!
     await view.mockMouse.click(more.x + 1, more.y)
     await view.waitForFrame((frame) => !frame.includes("1 more"))
@@ -2626,6 +2907,8 @@ test("loaded hidden skills are pinned; hidden rows use normal color while token 
     expectRowColors("manual")
     expect(spans("loaded").some((span) => span.text.includes("Zulu") && span.fg.equals(white))).toBe(true)
     expect(spans("shared").some((span) => span.text.includes("Shared") && span.fg.equals(white))).toBe(true)
+    for (const skill of skills) expect(view.renderer.root.findDescendantById(`skills-panel.${skill.id}.tokens`)).toBeUndefined()
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
     setMuted(RGBA.fromHex("#6f767e"))
     await view.flush()
     for (const id of ["denied", "missing"]) expectRowColors(id)
@@ -2634,19 +2917,19 @@ test("loaded hidden skills are pinned; hidden rows use normal color while token 
     await view.flush()
     expect(order()).toEqual(["loaded", "manual", "denied", "visible", "shared", "missing"])
     expect(spans("denied").some((span) => span.text.includes("A denied") && span.fg.equals(white))).toBe(true)
-    expect(view.captureCharFrame()).toContain("2 loaded · 6 registered")
+    expect(rowIsLoaded(view, "skills-panel.loaded")).toBe(true)
     setScope("loaded")
-    await view.flush()
+    await waitUntil(view, () => rowIsLoaded(view, "skills-panel.loaded") && view.renderer.root.findDescendantById("skills-panel.visible") === undefined)
     expect(order()).toEqual(["loaded", "manual"])
+    expect(cell(view, "mcp-skill-bar.tab-skill.count")).toBe("2")
     expectRowColors("manual")
-    expect(view.captureCharFrame()).toContain("Skills (2 loaded)")
     setScope("model")
-    await view.flush()
+    await waitUntil(view, () => rowIsLoaded(view, "skills-panel.loaded") && rowIsIdle(view, "skills-panel.visible"))
     expect(order()).toEqual(["loaded", "manual", "denied", "visible", "shared"])
-    expect(view.captureCharFrame()).toContain("2 loaded · 4 visible")
-    setToken("off")
-    await view.flush()
-    expect(view.captureCharFrame()).not.toContain(" tok")
+    expect(cell(view, "mcp-skill-bar.tab-skill.count")).toBe("5")
+    for (const skill of skills) expect(view.renderer.root.findDescendantById(`skills-panel.${skill.id}.tokens`)).toBeUndefined()
+    expect(view.captureCharFrame()).not.toContain(" est.")
+    expect(view.captureCharFrame()).not.toContain("~")
     expectRowColors("manual")
   }, { width: 100 })
 })
@@ -2655,7 +2938,7 @@ test("grouped settings keep values aligned and keyboard selection visible in sho
   await withSider(makeContext(), async (view, host) => {
     host.open()
     await view.waitForFrame((frame) => frame.includes("model-visible"))
-    for (const key of ["switch", "scope", "preview", "mention", "token", "state"]) {
+    for (const key of ["switch", "scope", "visibleSkills", "preview", "mention"]) {
       const row = view.renderer.root.findDescendantById(`skills-sider.${key}`)!
       const [label, value] = row.getChildren()
       expect(value.x).toBeGreaterThanOrEqual(label.x + label.width + 1)
@@ -2664,16 +2947,19 @@ test("grouped settings keep values aligned and keyboard selection visible in sho
     }
     view.mockInput.pressKey("HOME")
     view.mockInput.pressArrow("down")
-    view.mockInput.pressArrow("down")
-    for (let i = 0; i < 3; i++) view.mockInput.pressArrow("right")
-    await view.waitForFrame((frame) => /Token estimation\s+total cost/.test(frame))
-    const tokenRow = view.renderer.root.findDescendantById("skills-sider.token")!
-    const [tokenLabel, tokenValue] = tokenRow.getChildren()
-    expect(tokenValue.x).toBeGreaterThanOrEqual(tokenLabel.x + tokenLabel.width + 1)
-    expect(tokenValue.x + tokenValue.width).toBeLessThanOrEqual(39)
-    expect(tokenRow.height).toBe(1)
-    await view.mockMouse.click(tokenValue.x + tokenValue.width - 2, tokenRow.y)
-    await view.waitForFrame((frame) => /Token estimation\s+off/.test(frame))
+    view.mockInput.pressArrow("right")
+    await view.waitForFrame((frame) => /Display scope\s+registered/.test(frame))
+    const scopeRow = view.renderer.root.findDescendantById("skills-sider.scope")!
+    const [scopeLabel, scopeValue] = scopeRow.getChildren()
+    expect(scopeValue.x).toBeGreaterThanOrEqual(scopeLabel.x + scopeLabel.width + 1)
+    expect(scopeValue.x + scopeValue.width).toBeLessThanOrEqual(39)
+    expect(scopeRow.height).toBe(1)
+    await view.mockMouse.click(scopeValue.x + scopeValue.width - 2, scopeRow.y)
+    await view.waitForFrame((frame) => /Display scope\s+loaded-only/.test(frame))
+    const [scopeLabelAgain, scopeValueAgain] = scopeRow.getChildren()
+    expect(scopeValueAgain.x).toBeGreaterThanOrEqual(scopeLabelAgain.x + scopeLabelAgain.width + 1)
+    expect(scopeValueAgain.x + scopeValueAgain.width).toBeLessThanOrEqual(39)
+    expect(scopeRow.height).toBe(1)
     view.mockInput.pressKey("END")
     await view.waitForFrame((frame) => /Insert @mention\s+right-click/.test(frame))
     view.mockInput.pressArrow("down")
@@ -2681,18 +2967,18 @@ test("grouped settings keep values aligned and keyboard selection visible in sho
     expect(view.captureCharFrame()).not.toContain("Search")
     expect(host.draft.skills).toEqual([])
     await host.escape()
-    await view.waitForFrame((frame) => frame.includes("No skills registered"))
+    await view.waitForFrame((frame) => frame.includes("No skills loaded"))
     expect(host.submits()).toBe(0)
   }, { width: 40, height: 14 })
 })
 
-test.each(["listing", "load-delta", "loaded-total"] as const)("%s token columns right-align, total visible IDs and avoid the absolute scrollbar", async (token) => {
+test.each(["listing", "off"] as const)("legacy %s token setting renders no sidebar token column or meta while rows stay clear of the absolute scrollbar", async (token) => {
   const visible = { id: "long-id-" + "x".repeat(50), name: "Shared", description: "A", path: "/builtin/test.md", content: "x".repeat(512) }
   const hidden = { id: "manual", name: "Shared", description: "Manual", autoinvoke: false, content: "y".repeat(5200) }
   const [skills, setSkills] = createSignal([visible])
   let render!: (input: { sessionID: string }) => any
   let scroll!: ScrollBoxRenderable
-  const context = makeContext({ skills, prefs: { token }, slot: (claim) => { render = claim.render; return () => {} } })
+  const context = makeContext({ skills, settings: { token }, slot: (claim) => { render = claim.render; return () => {} } })
   const cleanup = plugin.setup!(context) as () => void
   const view = await testRender(() => <box width="100%" height="100%" paddingX={2}>
     <scrollbox ref={(value) => { scroll = value; value.verticalScrollBar.resetVisibilityControl() }}
@@ -2702,127 +2988,150 @@ test.each(["listing", "load-delta", "loaded-total"] as const)("%s token columns 
     </scrollbox>
   </box>, { width: 42, height: 12 })
   try {
-    await view.waitForFrame((frame) => frame.includes(" tok"))
-    const before = view.renderer.root.findDescendantById(`skills-panel.${visible.id}.tokens`)!
-    const right = before.x + before.width
+    const tokenId = `skills-panel.${visible.id}.tokens`
+    await view.waitForFrame((frame) => frame.includes("Shared") && frame.includes("core"))
+    expect(view.renderer.root.findDescendantById(tokenId)).toBeUndefined()
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
+    expect(view.captureCharFrame()).not.toContain("~")
     expect(scroll.verticalScrollBar.visible).toBe(false)
     setSkills([visible, hidden])
     context.data.location.skill.invalidate(context.location)
     await context.data.location.skill.sync(context.location)
     await view.flush()
     expect(scroll.verticalScrollBar.visible).toBe(true)
-    expect(view.renderer.root.findDescendantById(`skills-panel.${visible.id}.tokens`)!.x + before.width).toBe(right)
-    expect(view.captureCharFrame()).not.toContain("manual") // Hidden, not loaded: no contribution.
+    expect(view.captureCharFrame()).not.toContain("manual") // Hidden, not loaded: not displayed.
     for (const width of [42, 30, 26]) {
       view.resize(width, 12)
       await view.flush()
-      const total = view.renderer.root.findDescendantById("skills-panel.total-tokens")!
-      const row = view.renderer.root.findDescendantById(`skills-panel.${visible.id}.tokens`)!
-      expect(total.x + total.width).toBe(row.x + row.width)
+      const row = view.renderer.root.findDescendantById(`skills-panel.${visible.id}`)!
       expect(row.x + row.width).toBeLessThanOrEqual(scroll.verticalScrollBar.x)
       expect(row.height).toBe(1)
       const line = view.captureCharFrame().split("\n")[row.y]
-      expect(line.slice(row.x, row.x + row.width).trim()).toMatch(/^~[\d.]+k? tok$/)
-      expect(line.slice(row.x, row.x + row.width).trim()).toBe(tokenLabel(estimateSkillTokens(visible, token)))
-      const expectedTotal = token === "listing" ? estimateSkillListingTotal([visible]) : token === "loaded-total"
-        ? estimateSkillListingTotal([visible])! + estimateSkillTokens(visible, "load-delta")! : estimateSkillTokens(visible, token)
-      expect(view.captureCharFrame().split("\n")[total.y].slice(total.x, total.x + total.width).trim()).toBe(tokenLabel(expectedTotal))
+      const text = line.slice(row.x, row.x + row.width).trim()
+      expect(text).not.toContain("~")
+      expect(text).toContain("Shared")
+      expect(view.renderer.root.findDescendantById(tokenId)).toBeUndefined()
+      expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
+      expect(view.captureCharFrame()).not.toContain(" est.")
     }
   } finally { cleanup(); view.renderer.destroy() }
 })
 
-test("token totals sum only model-visible skills across scopes, loads and registered updates", async () => {
+test("legacy meta and token settings render nothing across scopes, loads and registered updates", async () => {
   let catalog = [
     { id: "one", name: "Shared", description: "One", path: "/builtin/one.md", content: "x".repeat(512) },
     { id: "manual", name: "Shared", description: "Manual", autoinvoke: false, path: "/builtin/manual.md", content: "y".repeat(5200) },
   ]
-  const label = (skill: typeof catalog[number]) => tokenLabel(estimateSkillTokens(skill, "load-delta"))
-  const visibleLabel = label(catalog[0])
   const [messages, setMessages] = createSignal<any[]>([])
-  const context = makeContext({ skills: () => catalog, messages, prefs: { token: "load-delta" } })
+  const context = makeContext({ skills: () => catalog, messages, settings: { token: "listing", state: "on" } })
   await withSider(context, async (view, host) => {
-    await view.waitForFrame((frame) => frame.includes(visibleLabel))
+    const noMetaOrTokens = () => {
+      expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
+      for (const id of ["one", "manual"]) {
+        expect(view.renderer.root.findDescendantById(`skills-panel.${id}.tokens`)).toBeUndefined()
+      }
+      expect(view.captureCharFrame()).not.toContain(" est.")
+      expect(view.captureCharFrame()).not.toContain("~")
+    }
+    await view.waitForFrame((frame) => frame.includes("Shared") && frame.includes("core"))
+    expect(view.renderer.root.findDescendantById("skills-panel.manual")).toBeUndefined() // hidden manual excluded by model scope
+    noMetaOrTokens()
     await host.change("scope") // model -> registered
-    await view.waitForFrame((frame) => frame.includes(label(catalog[1]))) // hidden manual keeps a row estimate
-    expect(cell(view, "skills-panel.total-tokens")).toBe(visibleLabel) // but never enters the total
+    await waitUntil(view, () => view.renderer.root.findDescendantById("skills-panel.manual") !== undefined)
+    expect(cell(view, "mcp-skill-bar.tab-skill.count")).toBe("2")
+    noMetaOrTokens()
     setMessages([{ type: "skill", skill: "manual" }])
     await host.change("scope") // registered -> loaded
-    await view.waitForFrame((frame) => frame.includes("Skills (1 loaded)") && frame.includes(label(catalog[1])))
-    expect(view.renderer.root.findDescendantById("skills-panel.one")).toBeUndefined()
-    expect(cell(view, "skills-panel.total-tokens")).toBe("~0 tok")
+    await waitUntil(view, () => view.renderer.root.findDescendantById("skills-panel.manual") !== undefined
+      && view.renderer.root.findDescendantById("skills-panel.one") === undefined)
+    expect(cell(view, "mcp-skill-bar.tab-skill.count")).toBe("1")
+    noMetaOrTokens()
     catalog = [{ ...catalog[1], content: "z".repeat(800) }]
     context.data.location.skill.invalidate(context.location)
     await context.data.location.skill.sync(context.location)
-    await view.waitForFrame((frame) => frame.includes(label(catalog[0])))
-    expect(cell(view, "skills-panel.total-tokens")).toBe("~0 tok")
+    await view.flush()
+    expect(view.renderer.root.findDescendantById("skills-panel.manual")).toBeDefined()
+    noMetaOrTokens()
     catalog = []
     context.data.location.skill.invalidate(context.location)
     await context.data.location.skill.sync(context.location)
-    await view.waitForFrame((frame) => normalizeDots(frame).includes("• manual")) // definition gone: ID-only row, estimate unknown
-    expect(cell(view, "skills-panel.manual.tokens")).toBe("-")
-    expect(cell(view, "skills-panel.total-tokens")).toBe("~0 tok")
+    await view.waitForFrame((frame) => frame.includes("manual")) // definition gone: ID-only row remains
+    noMetaOrTokens()
     setMessages([...messages(), { id: "compact", type: "compaction", status: "completed" }])
-    await view.waitForFrame((frame) => frame.includes("No skills loaded") && frame.includes("~0 tok"))
-    await host.change("token") // load cost -> total cost
-    expect(view.captureCharFrame()).toContain("~0 tok")
-    await host.change("token") // total cost -> off
-    expect(view.captureCharFrame()).not.toContain(" tok")
+    await view.waitForFrame((frame) => frame.includes("No skills loaded"))
+    expect(cell(view, "mcp-skill-bar.tab-skill.count")).toBe("0")
+    noMetaOrTokens()
   })
 })
 
-test("total cost includes visible list-entry guidance once plus each ordinary load without loading skills", async () => {
+test("registered scope lists hidden rows without token columns and loaded scope stays empty until a load", async () => {
   const visible = [
     { id: "one", name: "One", description: "First", path: "/builtin/one.md", content: "Body one" },
     { id: "two", name: "Two", description: "Second", path: "/builtin/two.md", content: "Body two" },
   ]
   const hidden = { id: "hidden", name: "Hidden", description: "Manual", autoinvoke: false, path: "/builtin/manual.md", content: "Manual body" }
-  const context = makeContext({ skills: () => [...visible, hidden], prefs: { token: "loaded-total", scope: "registered" } })
-  const expected = estimateSkillListingTotal(visible)! + visible.reduce((sum, skill) => sum + estimateSkillTokens(skill, "load-delta")!, 0)
+  const context = makeContext({ skills: () => [...visible, hidden], settings: { token: "listing", scope: "registered" } })
   await withSider(context, async (view, host) => {
-    await view.waitForFrame((frame) => frame.includes("• Hidden") && frame.includes(tokenLabel(expected)))
-    expect(cell(view, "skills-panel.total-tokens")).toBe(tokenLabel(expected))
-    for (const skill of visible) expect(cell(view, `skills-panel.${skill.id}.tokens`)).toBe(tokenLabel(estimateSkillTokens(skill, "loaded-total")))
-    expect(cell(view, "skills-panel.hidden.tokens")).toBe(tokenLabel(estimateSkillTokens({ ...hidden, modelVisible: false }, "load-delta")))
-    expect(view.captureCharFrame()).toContain("0 loaded")
-    await host.change("scope") // registered -> loaded-only; no actual loads, so no contribution.
+    await view.waitForFrame((frame) => frame.includes("• Hidden") && frame.includes("• One") && frame.includes("• Two"))
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
+    for (const skill of [...visible, hidden]) {
+      expect(view.renderer.root.findDescendantById(`skills-panel.${skill.id}.tokens`)).toBeUndefined()
+    }
+    expect(view.captureCharFrame()).not.toContain(" est.")
+    expect(view.captureCharFrame()).not.toContain("~")
+    expect(cell(view, "mcp-skill-bar.tab-skill.count")).toBe("3")
+    await host.change("scope") // registered -> loaded-only; no actual loads
     await view.waitForFrame((frame) => frame.includes("No skills loaded"))
-    expect(cell(view, "skills-panel.total-tokens")).toBe("~0 tok")
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
+    expect(cell(view, "mcp-skill-bar.tab-skill.count")).toBe("0")
     expect(host.draft.skills).toEqual([])
     expect(host.submits()).toBe(0)
     expect(host.prompt.plainText).toBe("keep @file ")
   })
 })
 
-test.each([["metadata", "list entry"], ["instructions", "load cost"], ["loaded-total", "total cost"]])("existing terminal-memory token mode %s displays as %s without resetting other settings", async (legacy, label) => {
+test.each(["metadata", "instructions", "loaded-total", "off", "load-delta"])("legacy settings token mode %s migrates to list entry without resetting other settings and shows no removed options", async (legacy) => {
+  const [legacyStore, setLegacyStore] = createStore<any>({ switch: "on", scope: "registered", token: legacy, state: "off", preview: "left-click", mention: "right-click" })
   const context = makeContext({
-    prefs: { token: legacy, scope: "registered", state: "off" },
     skills: () => [{ id: "one", name: "One", description: "One", path: "/builtin/one.md", content: "Body" }],
+    // Deliberately no settingsVersion: exercises the one-time legacy v1 migration.
+    storage: { store: () => [legacyStore, async (mutation: (draft: any) => void) => { setLegacyStore(produce(mutation)) }] },
   })
   await withSider(context, async (view, host) => {
     host.open()
-    await view.waitForFrame((frame) => frame.includes("Skills Sidebar"))
-    expect(view.captureCharFrame()).toMatch(new RegExp(`Token estimation\\s+${label}`))
+    await view.waitForFrame((frame) => frame.includes("Show sidebar") && frame.includes("Display scope"))
     expect(view.captureCharFrame()).toMatch(/Display scope\s+registered/)
-    expect(view.captureCharFrame()).toMatch(/Header counts\s+off/)
+    expect(view.captureCharFrame()).not.toContain("Token estimation")
+    expect(view.captureCharFrame()).not.toContain("Header counts")
+    expect(view.renderer.root.findDescendantById("skills-sider.token")).toBeUndefined()
+    expect(view.renderer.root.findDescendantById("skills-sider.state")).toBeUndefined()
     expect(host.submits()).toBe(0)
+    expect(legacyStore.settingsVersion).toBe(CURRENT_SETTINGS_VERSION)
+    expect(legacyStore.token).toBe("listing")
+    expect(legacyStore.scope).toBe("registered")
+    expect(legacyStore.state).toBe("off")
+    expect(legacyStore.preview).toBe("left-click")
+    expect(legacyStore.mention).toBe("right-click")
   })
 })
 
-test.each(["load-delta", "loaded-total"] as const)("%s columns and the overview share asynchronous server path samples without loading or sending", async (mode) => {
+test("sidebar rows never trigger path samples; the preview shares async samples without loading or sending", async () => {
   const pending = Promise.withResolvers<any>()
   const calls: any[] = []
   const skill = { id: "sample", name: "Sample", description: "", path: "/server/skills/sample/SKILL.md", content: "Registered body." }
   const location = { directory: "/server/project", workspaceID: "remote" }
   const context = makeContext({
-    skills: () => [skill], session: () => ({ agent: "build", location }), prefs: { token: mode },
+    skills: () => [skill], session: () => ({ agent: "build", location }),
     fileList: (input) => { calls.push(input); return pending.promise },
   })
   await withSider(context, async (view, host) => {
     await view.waitForFrame((frame) => frame.includes("• Sample"))
-    expect(cell(view, "skills-panel.sample.tokens")).toBe("-")
-    expect(cell(view, "skills-panel.total-tokens")).toBe("-")
-    await view.mockMouse.click(4, 1)
+    expect(calls).toEqual([])
+    expect(view.renderer.root.findDescendantById("skills-panel.sample.tokens")).toBeUndefined()
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
+    await clickNode(view, "skills-panel.sample")
     await waitForMarkdown(view)
+    expect(calls).toEqual([{ location, path: "/server/skills/sample" }])
     expect(view.captureCharFrame()).toContain("load cost - · total cost -")
     pending.resolve({ location, data: [
       { type: "file", path: "../skills/sample/SKILL.md" },
@@ -2835,80 +3144,98 @@ test.each(["load-delta", "loaded-total"] as const)("%s columns and the overview 
     expect(view.captureCharFrame()).toContain("stats: chars 16")
     expect(view.captureCharFrame()).not.toContain("size:")
     await host.escape()
-    const rowLabel = tokenLabel(estimateSkillTokens(sampled, mode))
-    const headerLabel = mode === "loaded-total" ? tokenLabel(estimateSkillListingTotal([sampled])! + estimateSkillTokens(sampled, "load-delta")!) : load
-    await view.waitForFrame((frame) => frame.includes(rowLabel) && frame.includes(headerLabel))
-    expect(cell(view, "skills-panel.sample.tokens")).toBe(rowLabel)
-    expect(cell(view, "skills-panel.total-tokens")).toBe(headerLabel)
+    await view.flush()
+    expect(view.renderer.root.findDescendantById("skills-panel.sample.tokens")).toBeUndefined()
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
+    expect(view.captureCharFrame()).toContain("• Sample")
+    expect(view.captureCharFrame()).not.toContain(" est.")
     expect(calls).toEqual([{ location, path: "/server/skills/sample" }])
-    expect(view.captureCharFrame()).toContain("0 loaded")
     expect(host.draft.skills).toEqual([])
     expect(host.submits()).toBe(0)
     expect(host.prompt.plainText).toBe("keep @file ")
   }, { width: 120 })
 })
 
-test("path samples are lazy, location-isolated, invalidate on skill updates and discard late reads after cleanup", async () => {
+test("sidebar never fetches path samples for legacy token settings; preview samples stay location-isolated, clear on skill updates and discard late reads after cleanup", async () => {
   const requests = Array.from({ length: 4 }, () => Promise.withResolvers<any>())
   const events = new Map<string, (event: any) => void>()
   const calls: any[] = []
   const [workspaceID, setWorkspaceID] = createSignal("a")
-  const [token, setToken] = createSignal("off")
   const skill = { id: "sample", name: "Sample", description: "", path: "/server/skills/sample/SKILL.md", content: "Body" }
   const location = () => ({ directory: "/server/project", workspaceID: workspaceID() })
   const context = makeContext({
     skills: () => [skill], session: () => ({ agent: "build", location: location() }),
-    storage: { store: (_key, options) => [{ ...options.initial, get token() { return token() } }, async () => {}] },
+    settings: { token: "listing" },
     fileList: (input) => { calls.push(input); return requests[calls.length - 1].promise },
-    on: (name, callback) => { events.set(name, callback); return () => events.delete(name) },
   })
-  await withPanel(context, async (view) => {
+  // Wire raw listeners so the host-side mock does not itself invalidate on skill.updated.
+  context.data.on = ((name: string, callback: (event: any) => void) => {
+    events.set(name, callback)
+    return () => { events.delete(name) }
+  }) as typeof context.data.on
+  await withSider(context, async (view, host) => {
     await view.waitForFrame((frame) => frame.includes("• Sample"))
+    expect(view.renderer.root.findDescendantById("skills-panel.sample.tokens")).toBeUndefined()
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
+    expect(view.captureCharFrame()).not.toContain("~")
     expect(calls).toEqual([])
-    setToken("listing")
-    await view.waitForFrame((frame) => frame.includes(" tok"))
-    expect(calls).toEqual([])
-    setToken("load-delta")
+    await clickNode(view, "skills-panel.sample")
     await view.waitFor(() => calls.length === 1)
+    expect(view.captureCharFrame()).toContain("load cost - · total cost -")
+    await host.escape()
+    await view.flush()
     setWorkspaceID("b")
+    await view.flush()
+    await clickNode(view, "skills-panel.sample")
     await view.waitFor(() => calls.length === 2)
     const bFile = "/server/skills/sample/b-long-reference-name.md"
     requests[1].resolve({ location: location(), data: [{ type: "file", path: bFile }] })
-    const label = tokenLabel(estimateSkillTokens({ ...skill, fileSamples: [bFile] }, "load-delta"))
-    await view.waitForFrame((frame) => frame.includes(label))
+    const bSample = { ...skill, fileSamples: [bFile] }
+    const loadLabel = tokenLabel(estimateSkillTokens(bSample, "load-delta"))
+    const totalLabel = tokenLabel(estimateSkillTokens(bSample, "loaded-total"))
+    await view.waitForFrame((frame) => frame.includes(`load cost ${loadLabel}`) && frame.includes(`total cost ${totalLabel}`))
     requests[0].resolve({ location: { directory: "/server/project", workspaceID: "a" }, data: [] })
     await view.flush()
-    expect(view.captureCharFrame()).toContain(label)
+    expect(view.captureCharFrame()).toContain(`load cost ${loadLabel}`)
+    const invalidateSpy = spyOn(context.data.location.skill, "invalidate")
+    const syncSpy = spyOn(context.data.location.skill, "sync")
+    const invalidateBefore = invalidateSpy.mock.calls.length
+    const syncBefore = syncSpy.mock.calls.length
     events.get("skill.updated")!({ location: location(), data: {} })
+    await view.waitForFrame((frame) => frame.includes("load cost - · total cost -"))
+    expect(invalidateSpy.mock.calls.length).toBe(invalidateBefore)
+    expect(syncSpy.mock.calls.length).toBeGreaterThan(syncBefore)
+    expect(calls.length).toBe(2)
+    expect(view.renderer.root.findDescendantById("skills-panel.sample.tokens")).toBeUndefined()
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
+    await host.escape()
+    await view.flush()
+    await clickNode(view, "skills-panel.sample")
     await view.waitFor(() => calls.length === 3)
-    requests[2].reject(new Error("directory unavailable"))
-    await view.waitForFrame((frame) => !frame.includes(label))
-    expect(view.renderer.root.findDescendantById("skills-panel.sample.tokens")).toBeDefined()
-    events.get("skill.updated")!({ location: location(), data: {} })
-    await view.waitFor(() => calls.length === 4)
-  })
-  // Cleanup aborts the still-pending recursive read: no request for the child follows.
-  requests[3].resolve({ location: location(), data: [{ type: "directory", path: "/server/skills/sample/not-read" }] })
-  await Bun.sleep(0)
-  expect(calls.length).toBe(4)
+    // Cleanup aborts the still-pending recursive read: no request for the child follows.
+    host.cleanup()
+    requests[2].resolve({ location: location(), data: [{ type: "directory", path: "/server/skills/sample/not-read" }] })
+    await Bun.sleep(0)
+    expect(calls.length).toBe(3)
+  }, { width: 120 })
 })
 
 test.each(["right-click", "middle-click"] as const)("native %s mention never renders the transient skill picker, even when its filter is delayed", async (mention) => {
   const [ready, setReady] = createSignal(false)
-  const context = makeContext({ skills: () => [{ id: "one", name: "One", description: "One" }], prefs: { mention } })
+  const context = makeContext({ skills: () => [{ id: "one", name: "One", description: "One" }], settings: { mention } })
   await withSider(context, async (view, host) => {
     await view.waitForFrame((frame) => frame.includes("• One"))
     const recorder = new TestRecorder(view.renderer)
     recorder.rec()
     try {
-      await view.mockMouse.click(4, 1, mention === "middle-click" ? 1 : 2)
+      await clickNode(view, "skills-panel.one", mention === "middle-click" ? 1 : 2)
       await view.waitFor(() => host.draft.skills.length === 1)
       await view.flush()
       expect(recorder.recordedFrames.length).toBeGreaterThan(0)
       expect(recorder.recordedFrames.some(({ frame }) => frame.includes("Native skills") || frame.includes("Loading native skills"))).toBe(false)
       expect(host.prompt.plainText).toBe("@one keep @file ")
       expect(host.draft.files).toEqual([{ uri: "file:///keep.txt" }])
-      expect(view.captureCharFrame()).toContain("0 loaded")
+      expect(view.captureCharFrame()).toContain("• One")
       expect(host.submits()).toBe(0)
     } finally { recorder.stop() }
   }, { nativeReady: ready, onNativeOpen: () => { setTimeout(() => setReady(true), 35) } })
@@ -2918,7 +3245,7 @@ test("cancelled native mention releases the frame wait without inserting or send
   const context = makeContext({ skills: () => [{ id: "one", name: "One", description: "One" }] })
   await withSider(context, async (view, host) => {
     await view.waitForFrame((frame) => frame.includes("• One"))
-    await view.mockMouse.click(4, 1, 2)
+    await clickNode(view, "skills-panel.one", 2)
     await view.waitFor(() => context.renderer.currentFocusedEditor === host.prompt)
     await view.flush()
     expect(host.dispatches).toEqual(["prompt.skills"])
@@ -2932,7 +3259,7 @@ test("cancelled native mention releases the frame wait without inserting or send
 test("Skills Sidebar settings persist across sessions and restarts without saving collapse state", async () => {
   const directory = mkdtempSync(join(tmpdir(), "skills-settings-"))
   const [sessionID, setSessionID] = createSignal("session-1")
-  const expected = { switch: "off", scope: "registered", token: "listing", state: "off", preview: "middle-click", mention: "off" }
+  const expected = { switch: "off", scope: "registered", visibleSkills: 11, token: "listing", state: "on", preview: "middle-click", mention: "off", settingsVersion: 2 }
   const terminal = () => makeContext({
     skills: () => [{ id: "one", name: "One", description: "One" }],
     session: (id) => ({ agent: "build", location: { directory: id } }),
@@ -2954,41 +3281,58 @@ test("Skills Sidebar settings persist across sessions and restarts without savin
   try {
     await withSider(terminal(), async (view, host) => {
       await view.waitForFrame((frame) => frame.includes("• One"))
-      await view.mockMouse.click(4, 0)
-      await view.waitForFrame((frame) => frame.includes("▶ Skills"))
+      expect(cell(view, "mcp-skill-bar.toggle")).toBe("▼")
+      expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
       await host.change("scope")
-      await host.change("token")
-      await host.change("state")
+      await host.change("visibleSkills")
       await host.change("preview")
       await host.change("mention")
       await host.change("switch")
-      expect(view.captureCharFrame()).not.toContain("Skills")
+      await view.flush()
+      expect(view.captureCharFrame()).not.toContain("SKILL ")
+      expect(view.renderer.root.findDescendantById("mcp-skill-bar.tab-skill")).toBeUndefined()
+      expect(view.renderer.root.findDescendantById("mcp-skill-bar.tab-mcp")).toBeDefined()
+      expect(view.renderer.root.findDescendantById("mcp-skill-bar.manage")).toBeDefined()
+      expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
+      expect(cell(view, "mcp-skill-bar.toggle")).toBe("▼")
       setSessionID("session-2")
       await view.flush()
       host.open()
       await view.waitForFrame((frame) => /Show sidebar\s+off/.test(frame) && /Display scope\s+registered/.test(frame))
+      expect(view.captureCharFrame()).toMatch(/Visible skills\s+11/)
       expect(view.captureCharFrame()).toMatch(/Skill overview\s+middle-click/)
+      expect(view.captureCharFrame()).not.toMatch(/Token estimation|Header counts/)
       expect(host.draft.skills).toEqual([])
       expect(host.submits()).toBe(0)
       expect(JSON.parse(readFileSync(join(directory, "settings.json"), "utf8"))).toEqual(expected)
       // A fresh disk value, not yet reflected in this TUI, must survive an unrelated update.
       writeFileSync(join(directory, "settings.json"), JSON.stringify({ ...expected, scope: "loaded" }))
       await host.escape()
-      await host.change("state", "left")
-      await host.change("state")
+      await host.change("preview")
+      expected.preview = "right-click"
       expected.scope = "loaded"
       expect(JSON.parse(readFileSync(join(directory, "settings.json"), "utf8"))).toEqual(expected)
     }, { sessionID })
     await withSider(terminal(), async (view, host) => {
       host.open()
       await view.waitForFrame((frame) => /Display scope\s+loaded-only/.test(frame))
-      for (const pattern of [/Show sidebar\s+off/, /Token estimation\s+list entry/, /Header counts\s+off/, /Skill overview\s+middle-click/, /Insert @mention\s+off/]) {
+      for (const pattern of [/Show sidebar\s+off/, /Visible skills\s+11/, /Skill overview\s+right-click/, /Insert @mention\s+off/]) {
         expect(view.captureCharFrame()).toMatch(pattern)
       }
+      expect(view.captureCharFrame()).not.toMatch(/Token estimation|Header counts/)
+      expect(view.renderer.root.findDescendantById("skills-sider.token")).toBeUndefined()
+      expect(view.renderer.root.findDescendantById("skills-sider.state")).toBeUndefined()
       await host.escape()
       await host.change("switch")
-      await view.waitForFrame((frame) => frame.includes("▼ Skills"))
-      expect(view.captureCharFrame()).not.toContain("▶ Skills")
+      await view.waitForFrame((frame) => frame.includes("SKILL ") && frame.includes("MCP  0"))
+      expect(view.renderer.root.findDescendantById("mcp-skill-bar.tab-skill")).toBeDefined()
+      expect(view.renderer.root.findDescendantById("skills-panel.one")).toBeUndefined()
+      await clickNode(view, "mcp-skill-bar.tab-skill")
+      await view.waitForFrame((frame) => frame.includes("No skills loaded"))
+      expect(view.captureCharFrame()).not.toContain("No MCP servers configured")
+      // The persisted scope stays loaded-only and legacy token/state fields no longer surface in the sidebar.
+      expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
+      expect(view.captureCharFrame()).not.toContain(" est.")
     }, { sessionID })
   } finally { rmSync(directory, { recursive: true, force: true }) }
 })
@@ -3037,16 +3381,25 @@ test("durable settings reject mouse conflicts against the latest values from ano
   })
 })
 
-test("legacy memory displayMode is retained as scope when the new settings are first changed", async () => {
-  const [state, setState] = createStore({ collapsed: false, displayMode: "registered" })
-  const context = makeContext({ storage: { memory: () => [state, (update: (draft: typeof state) => void) => setState(produce(update))] } })
+test("legacy durable displayMode is retained as scope when new settings are first changed", async () => {
+  const [legacyStore, setLegacyStore] = createStore<any>({
+    switch: "on", displayMode: "registered", preview: "left-click", mention: "right-click", token: "metadata", state: "on",
+  })
+  const context = makeContext({
+    storage: { store: () => [legacyStore, async (update: (draft: any) => void) => { setLegacyStore(produce(update)) }] },
+  })
   await withSider(context, async (view, host) => {
     host.open()
     await view.waitForFrame((frame) => /Display scope\s+registered/.test(frame) && /Skill overview\s+left-click/.test(frame))
+    expect(view.captureCharFrame()).not.toMatch(/Token estimation|Header counts/)
     await host.escape()
-    await host.change("token")
+    await host.change("preview")
     host.open()
-    await view.waitForFrame((frame) => /Display scope\s+registered/.test(frame) && /Insert @mention\s+right-click/.test(frame) && /Skill overview\s+left-click/.test(frame))
+    await view.waitForFrame((frame) => /Display scope\s+registered/.test(frame) && /Insert @mention\s+right-click/.test(frame) && /Skill overview\s+middle-click/.test(frame))
+    expect(legacyStore.settingsVersion).toBe(CURRENT_SETTINGS_VERSION)
+    expect(legacyStore.scope).toBe("registered")
+    expect(legacyStore.token).toBe("listing")
+    expect(legacyStore.preview).toBe("middle-click")
     expect(host.submits()).toBe(0)
   })
 })
@@ -3059,7 +3412,7 @@ test("mention of a loaded ID removed from the registry warns without inventing a
   })
   await withSider(context, async (view, host) => {
     await view.waitForFrame((frame) => normalizeDots(frame).includes("• removed"))
-    await view.mockMouse.click(4, 1, 2)
+    await clickNode(view, "skills-panel.removed", 2)
     expect(toasts[0]?.message).toBe("Skill is no longer registered")
     expect(host.draft.skills).toEqual([])
     expect(host.dispatches).not.toContain("prompt.skills")
@@ -3071,7 +3424,7 @@ test("sidebar mention does not inject into a shell prompt and unload cancels a p
   const toasts: any[] = []
   const context = makeContext({ skills: () => [{ id: "one", name: "One", description: "One" }], toastShow: (toast) => toasts.push(toast) })
   await withSider(context, async (view, host) => {
-    await view.mockMouse.click(4, 1, 2)
+    await clickNode(view, "skills-panel.one", 2)
     await view.waitFor(() => toasts.length > 0)
     expect(toasts[0].message).toBe("Prompt busy; try again")
     expect(host.draft.skills).toEqual([])
@@ -3085,7 +3438,7 @@ test("sidebar mention does not inject into a shell prompt and unload cancels a p
       expect(view.renderer.listenerCount(CliRenderEvents.FOCUSED_EDITOR)).toBeGreaterThan(0)
       host.cleanup()
     }
-    await view.mockMouse.click(4, 1, 2)
+    await clickNode(view, "skills-panel.one", 2)
     await view.flush()
     expect(view.renderer.listenerCount(CliRenderEvents.FOCUSED_EDITOR)).toBe(0)
     expect(host.draft.skills).toEqual([])
@@ -3100,7 +3453,7 @@ test("sidebar mention does not select an obsolete native index when the registry
   const context = makeContext({ skills: () => skills, toastShow: (toast) => toasts.push(toast) })
   await withSider(context, async (view, host) => {
     await view.waitForFrame((frame) => frame.includes("• Old"))
-    await view.mockMouse.click(4, 1, 2)
+    await clickNode(view, "skills-panel.old", 2)
     await view.waitFor(() => toasts.length === 1)
     expect(toasts[0].message).toBe("Skills changed; pick the skill again")
     expect(host.dispatches).toEqual(["prompt.skills"])
@@ -3125,7 +3478,7 @@ test("Skills Sidebar settings remain available on home without skills or an agen
   Object.assign(context.ui.router, { current: () => ({ type: "home" }) })
   await withSider(context, async (view, host) => {
     host.open()
-    await view.waitForFrame((frame) => frame.includes("Skills Sidebar") && frame.includes("Display scope"))
+    await view.waitForFrame((frame) => frame.includes("Show sidebar") && frame.includes("Display scope"))
     expect(view.captureCharFrame()).not.toContain("Agent unavailable")
     expect(view.captureCharFrame()).not.toContain("Loading skills")
     setLocation({ directory: "project-two" })
@@ -3144,21 +3497,20 @@ test("Skills Sidebar settings remain available on home without skills or an agen
 test.each(["left-click", "middle-click", "right-click", "off"] as const)("sidebar preview obeys %s and never mentions, loads or sends", async (preview) => {
   const skill = { id: "review", name: "Review", description: "Review code", content: "Preview Markdown." }
   const before = JSON.stringify(skill)
-  const context = makeContext({ skills: () => [skill], prefs: { preview, mention: "off" } })
+  const context = makeContext({ skills: () => [skill], settings: { preview, mention: "off" } })
   await withSider(context, async (view, host) => {
     await view.waitForFrame((frame) => frame.includes("• Review"))
     for (const button of [0, 1, 2] as const) {
-      await view.mockMouse.pressDown(4, 1, button)
+      await pressNode(view, "skills-panel.review", button)
       expect(view.captureCharFrame()).not.toContain("Preview Markdown.")
-      await view.mockMouse.release(4, 1, button)
-      await view.flush()
+      await releaseNode(view, "skills-panel.review", button)
       if ((button === 0 && preview === "left-click") || (button === 1 && preview === "middle-click") || (button === 2 && preview === "right-click")) {
         await waitForMarkdown(view)
         await view.waitForFrame((frame) => frame.includes("Preview Markdown."))
         expect(view.captureCharFrame()).toContain("path: -")
         expect(view.captureCharFrame()).toContain("stats:")
         await host.escape()
-      } else expect(view.captureCharFrame()).toContain("Skills (0 loaded · 1 visible)")
+      } else expect(view.captureCharFrame()).toContain("• Review")
     }
     expect(host.draft.skills).toEqual([])
     expect(host.prompt.plainText).toBe("keep @file ")
@@ -3174,17 +3526,16 @@ test.each(["left-click", "middle-click", "right-click", "off"] as const)("sideba
     { id: "a-visible", name: "Shared name", description: "Visible", content: "Do not preview" },
   ]
   const before = JSON.stringify(skills)
-  const context = makeContext({ skills: () => skills, prefs: { preview: "off", mention } })
+  const context = makeContext({ skills: () => skills, settings: { preview: "off", mention } })
   await withSider(context, async (view, host) => {
     await host.change("scope")
     await view.waitForFrame((frame) => frame.includes("• Shared name"))
     host.prompt.cursorOffset = 5
     for (const button of [0, 1, 2] as const) {
       const count = host.draft.skills.length
-      await view.mockMouse.pressDown(4, 2, button)
+      await pressNode(view, "skills-panel.z-manual", button)
       expect(host.draft.skills.length).toBe(count)
-      await view.mockMouse.release(4, 2, button)
-      await view.flush()
+      await releaseNode(view, "skills-panel.z-manual", button)
       const expected = (button === 0 && mention === "left-click") || (button === 1 && mention === "middle-click") || (button === 2 && mention === "right-click")
       if (expected) await view.waitFor(() => host.draft.skills.length === 1)
       else expect(host.draft.skills.length).toBe(count)
@@ -3193,11 +3544,11 @@ test.each(["left-click", "middle-click", "right-click", "off"] as const)("sideba
       expect(host.draft.skills).toEqual([{ id: "z-manual", mention: { start: 5, end: 14, text: "@z-manual" } }])
       expect(host.prompt.plainText).toBe("keep @z-manual @file ")
       const button = mention === "left-click" ? 0 : mention === "middle-click" ? 1 : 2
-      await view.mockMouse.click(4, 2, button)
+      await clickNode(view, "skills-panel.z-manual", button)
       await view.waitFor(() => host.dispatches.filter((id) => id === "dialog.select.submit").length === 2)
       expect(host.draft.skills.length).toBe(1)
       expect(host.prompt.plainText).toBe("keep @z-manual @file ")
-      await view.mockMouse.click(4, 1, button)
+      await clickNode(view, "skills-panel.a-visible", button)
       await view.waitFor(() => host.draft.skills.length === 2)
       expect(host.draft.skills[1].id).toBe("a-visible")
       expect(host.dispatches.slice(-4)).toEqual(["prompt.skills", "dialog.select.home", "dialog.select.next", "dialog.select.submit"])
@@ -3205,7 +3556,7 @@ test.each(["left-click", "middle-click", "right-click", "off"] as const)("sideba
     expect(host.draft.files).toEqual([{ uri: "file:///keep.txt" }])
     await view.flush()
     const frame = view.captureCharFrame()
-    expect(frame).toContain("Skills (0 loaded · 2 registered)")
+    expect(frame).toContain("SKILL  2")
     expect(frame).not.toContain("Do not preview")
     expect(host.submits()).toBe(0)
     expect(JSON.stringify(skills)).toBe(before)
@@ -3213,44 +3564,182 @@ test.each(["left-click", "middle-click", "right-click", "off"] as const)("sideba
 })
 
 
-test("new terminals start expanded and show only five skills until expanded", async () => {
-  const ids = ["skilla", "skillb", "skillc", "skilld", "skille", "skillf", "skillg", "skillh"]
+test("production defaults start collapsed on MCP; expanded SKILL shows only ten skills until expanded", async () => {
+  const ids = ["skilla", "skillb", "skillc", "skilld", "skille", "skillf", "skillg", "skillh", "skilli", "skillj", "skillk", "skilll"]
   const skills = ids.map((id) => ({ id, name: id, description: id, content: "# " + id }))
-  const context = makeContext({ useProductionCollapsed: true, skills: () => skills })
-  await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) => frame.includes("▼ Skills") && frame.includes("skilla") && frame.includes("3 more"))
+  const production = makeContext({ useProductionDefaults: true, skills: () => skills })
+  await withPanel(production, async (view) => {
+    await view.waitForFrame((frame) => frame.includes("▶") && frame.includes("MCP  0") && frame.includes("SKILL  12"))
+    expect(cell(view, "mcp-skill-bar.toggle")).toBe("▶")
     const frame = view.captureCharFrame()
-    for (const id of ids.slice(0, 5)) expect(frame).toContain(id)
-    for (const id of ids.slice(5)) expect(frame).not.toContain(id)
-    expect(frame).toContain("▸ 3 more")
-  }, { width: 60, height: 16 })
+    for (const id of ids) expect(frame).not.toContain(id)
+    expect(frame).not.toContain("2 more")
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
+    await clickNode(view, "mcp-skill-bar.toggle")
+    await view.waitForFrame((next) => next.includes("▼") && next.includes("No MCP servers configured"))
+    expect(view.captureCharFrame()).not.toContain("skilla")
+    await clickNode(view, "mcp-skill-bar.tab-skill")
+    await view.waitForFrame((next) => next.includes("skilla") && next.includes("2 more"))
+    const expandedFrame = view.captureCharFrame()
+    for (const id of ids.slice(0, 10)) expect(expandedFrame).toContain(id)
+    for (const id of ids.slice(10)) expect(expandedFrame).not.toContain(id)
+    expect(expandedFrame).toContain("▸ 2 more")
+  }, { width: 60, height: 18 })
 
-  const expanded = makeContext({ skills: () => skills })
+  const expanded = makeContext({ skills: () => skills, prefs: { activeTab: "skill", collapsed: false } })
   await withPanel(expanded, async (view) => {
-    await view.waitForFrame((frame) => frame.includes("skilla") && frame.includes("3 more"))
+    await view.waitForFrame((frame) => frame.includes("skilla") && frame.includes("2 more"))
     let frame = view.captureCharFrame()
-    for (const id of ids.slice(0, 5)) expect(frame).toContain(id)
-    for (const id of ids.slice(5)) expect(frame).not.toContain(id)
-    expect(frame).toContain("▸ 3 more")
+    for (const id of ids.slice(0, 10)) expect(frame).toContain(id)
+    for (const id of ids.slice(10)) expect(frame).not.toContain(id)
+    expect(frame).toContain("▸ 2 more")
 
-    const more = view.renderer.root.findDescendantById("skills-panel.more")!
-    await view.mockMouse.click(more.x + 1, more.y)
-    await view.waitForFrame((next) => next.includes("skillh") && next.includes("Show less"))
+    await clickNode(view, "skills-panel.more")
+    await view.waitForFrame((next) => next.includes("skilll") && next.includes("Show less"))
     frame = view.captureCharFrame()
     for (const id of ids) expect(frame).toContain(id)
     expect(frame).toContain("▾ Show less")
-    expect(frame.indexOf("skilla")).toBeLessThan(frame.indexOf("skillh"))
+    expect(frame.indexOf("skilla")).toBeLessThan(frame.indexOf("skilll"))
 
-    await view.mockMouse.click(more.x + 1, more.y, 2)
-    await view.waitForFrame((next) => !next.includes("skillh") && next.includes("3 more"))
+    await clickNode(view, "skills-panel.more", 2)
+    await view.waitForFrame((next) => !next.includes("skilll") && next.includes("2 more"))
     frame = view.captureCharFrame()
-    expect(frame).toContain("▸ 3 more")
+    expect(frame).toContain("▸ 2 more")
 
     // Other buttons keep the old no-op behavior.
-    await view.mockMouse.click(more.x + 1, more.y, 1)
-    await view.flush()
-    expect(view.captureCharFrame()).toContain("▸ 3 more")
-  }, { width: 60, height: 16 })
+    await clickNode(view, "skills-panel.more", 1)
+    expect(view.captureCharFrame()).toContain("▸ 2 more")
+  }, { width: 60, height: 18 })
+})
+
+test("SKILL list defaults to 10 visible rows and follows visibleSkills changes live", async () => {
+  const skills = Array.from({ length: 12 }, (_, index) => {
+    const suffix = String(index).padStart(2, "0")
+    return { id: `skill-${suffix}`, name: `Skill ${suffix}`, description: "Visible limit test", content: "" }
+  })
+  const rowIds = skills.map((skill) => `skills-panel.${skill.id}`)
+  const [settingsState, setSettingsState] = createStore({
+    ...defaultStoredSettings(),
+    visibleSkills: 10,
+  })
+  const context = makeContext({
+    skills: () => skills,
+    prefs: { activeTab: "skill", collapsed: false },
+    storage: {
+      store: () => [settingsState, async (mutation: (draft: typeof settingsState) => void) => {
+        setSettingsState(produce(mutation))
+      }],
+    },
+  })
+  await withPanel(context, async (view) => {
+    const visibleCount = () => rowIds.filter((id) => view.renderer.root.findDescendantById(id) !== undefined).length
+    const waitVisible = (count: number, moreText?: string) => waitUntil(view, () =>
+      visibleCount() === count
+      && (moreText === undefined
+        ? view.renderer.root.findDescendantById("skills-panel.more") === undefined
+        : view.renderer.root.findDescendantById("skills-panel.more") !== undefined && cell(view, "skills-panel.more") === moreText))
+
+    await view.waitForFrame((frame) => frame.includes("Skill 00") && frame.includes("SKILL  12"))
+    expect(cell(view, "mcp-skill-bar.tab-skill.count")).toBe("12")
+    await waitVisible(10, "▸ 2 more")
+    expect(view.renderer.root.findDescendantById(rowIds[10])).toBeUndefined()
+    expect(view.renderer.root.findDescendantById(rowIds[11])).toBeUndefined()
+
+    await clickNode(view, "skills-panel.more")
+    await waitVisible(12, "▾ Show less")
+    await clickNode(view, "skills-panel.more")
+    await waitVisible(10, "▸ 2 more")
+
+    setSettingsState("visibleSkills", 5)
+    await waitVisible(5, "▸ 7 more")
+    expect(view.renderer.root.findDescendantById(rowIds[5])).toBeUndefined()
+
+    // showAll=true keeps all rows visible until collapsed, and a limit at/above the list size removes the more row.
+    await clickNode(view, "skills-panel.more")
+    await waitVisible(12, "▾ Show less")
+    setSettingsState("visibleSkills", 12)
+    await waitVisible(12)
+    setSettingsState("visibleSkills", 15)
+    await waitVisible(12)
+    expect(cell(view, "mcp-skill-bar.tab-skill.count")).toBe("12")
+
+    // Non-positive and non-finite stored values fall back to the default 10.
+    setSettingsState("visibleSkills", 0)
+    await waitVisible(12, "▾ Show less")
+    setSettingsState("visibleSkills", Number.NaN)
+    await waitVisible(12, "▾ Show less")
+    setSettingsState("visibleSkills", 10)
+    await waitVisible(12, "▾ Show less")
+    await clickNode(view, "skills-panel.more")
+    await waitVisible(10, "▸ 2 more")
+    setSettingsState("visibleSkills", 0)
+    await waitVisible(10, "▸ 2 more")
+    setSettingsState("visibleSkills", Number.NaN)
+    await waitVisible(10, "▸ 2 more")
+  }, { width: 60, height: 18 })
+})
+
+test("Visible skills setting sits in Sidebar Display and cycles all allowed values with arrow keys and Enter", async () => {
+  const skills = Array.from({ length: 12 }, (_, index) => ({ id: `skill-${index}`, name: `Skill ${index}`, description: "x", content: "" }))
+  const context = makeContext({ skills: () => skills })
+  await withSider(context, async (view, host) => {
+    await view.waitForFrame((frame) => frame.includes("SKILL  12"))
+    host.open()
+    await view.waitForFrame((frame) => frame.includes("Show sidebar") && frame.includes("Display scope"))
+    const row = view.renderer.root.findDescendantById("skills-sider.visibleSkills")!
+    const scopeRow = view.renderer.root.findDescendantById("skills-sider.scope")!
+    const previewRow = view.renderer.root.findDescendantById("skills-sider.preview")!
+    expect(row).toBeDefined()
+    expect(scopeRow.y).toBeLessThan(row.y)
+    expect(row.y).toBeLessThan(previewRow.y)
+    expect(cell(view, "skills-sider.visibleSkills")).toContain("Visible skills")
+    expect(cell(view, "skills-sider.visibleSkills")).toContain("10")
+
+    view.mockInput.pressKey("HOME")
+    view.mockInput.pressArrow("down")
+    view.mockInput.pressArrow("down")
+    const expectValue = async (value: string) => {
+      await view.waitForFrame((frame) => new RegExp(`Visible skills\\s+${value}(\\s|$)`).test(frame))
+    }
+    view.mockInput.pressArrow("right")
+    await expectValue("11")
+    view.mockInput.pressArrow("left")
+    await expectValue("10")
+    view.mockInput.pressArrow("left")
+    await expectValue("9")
+    view.mockInput.pressArrow("right")
+    await expectValue("10")
+    view.mockInput.pressEnter()
+    await expectValue("11")
+    for (const value of ["12", "13", "14", "15", "5"]) {
+      view.mockInput.pressArrow("right")
+      await expectValue(value)
+    }
+    view.mockInput.pressArrow("left") // wrap backwards: 5 -> 15
+    await expectValue("15")
+    for (const value of ["14", "13", "12", "11", "10", "9", "8", "7", "6", "5"]) {
+      view.mockInput.pressArrow("left")
+      await expectValue(value)
+    }
+    await host.escape()
+    await view.waitForFrame((frame) => frame.includes("7 more") && frame.includes("SKILL  12"))
+    const visibleCount = () => skills.filter((skill) => view.renderer.root.findDescendantById(`skills-panel.${skill.id}`) !== undefined).length
+    expect(visibleCount()).toBe(5)
+    expect(view.captureCharFrame()).toContain("▸ 7 more")
+
+    host.open()
+    await view.waitForFrame((frame) => /Visible skills\s+5(\s|$)/.test(frame))
+    view.mockInput.pressKey("HOME")
+    view.mockInput.pressArrow("down")
+    view.mockInput.pressArrow("down")
+    for (const value of ["6", "7", "8", "9", "10"]) {
+      view.mockInput.pressEnter()
+      await expectValue(value)
+    }
+    await host.escape()
+    await view.waitForFrame((frame) => frame.includes("2 more"))
+    expect(visibleCount()).toBe(10)
+  })
 })
 
 test("skills invoked in the active turn show a green braille spinner and pin first until the turn ends", async () => {
@@ -3271,9 +3760,9 @@ test("skills invoked in the active turn show a green braille spinner and pin fir
     }
     const dot = (list: any[]) => list.find((span) => isDotText(span.text))!.fg
     const nameColor = (list: any[]) => list.find((span) => span.text.includes("skillh"))!.fg
-    await view.waitForFrame((frame) => frame.includes("skillh") && frame.includes("3 more"))
-    const firstRow = () => view.captureCharFrame().split(String.fromCharCode(10))[1].trim()
-    expect(SPINNER_FRAMES.some((frame) => firstRow() === `${frame} skillh`)).toBe(true)
+    await view.waitForFrame((frame) => frame.includes("skillh"))
+    const firstRow = () => view.captureCharFrame().split(String.fromCharCode(10))[nodeOf(view, "skills-panel.skillh").y].trim()
+    expect(SPINNER_FRAMES.some((frame) => firstRow().startsWith(`${frame} skillh`))).toBe(true)
     let spans = spansOf()
     expect(dot(spans).equals(green)).toBe(true)
     expect(nameColor(spans).equals(white)).toBe(true)
@@ -3286,23 +3775,25 @@ test("skills invoked in the active turn show a green braille spinner and pin fir
       } }],
     }
     setRev(1)
-    await view.waitForFrame((frame) => frame.includes("1 loaded"))
+    await view.flush()
+    await Bun.sleep(0)
+    await view.flush()
     spans = spansOf()
     expect(dot(spans).equals(green)).toBe(true)
     expect(nameColor(spans).equals(white)).toBe(true)
-    expect(SPINNER_FRAMES.some((frame) => firstRow() === `${frame} skillh`)).toBe(true)
+    expect(SPINNER_FRAMES.some((frame) => firstRow().startsWith(`${frame} skillh`))).toBe(true)
 
     messages.push({ type: "idle" })
     setRev(2)
-    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} skillh`))
+    await waitUntil(view, () => rowDotState(view, "skills-panel.skillh") === "used")
     spans = spansOf()
     expect(dot(spans).equals(RGBA.fromHex(USED_COLOR))).toBe(true)
     expect(nameColor(spans).equals(white)).toBe(true)
-    expect(firstRow()).toBe(`${USED_GLYPH} skillh`)
+    expect(firstRow().startsWith(`• skillh`)).toBe(true)
   }, { width: 60, height: 16 })
 })
 
-test("MCP sidebar shows statuses, collapses over two servers with independent storage and opens no dialog", async () => {
+test("MCP tab shows statuses, collapses via the merged header with only the settings store and opens no dialog", async () => {
   const stored = new Map<string, any>()
   const keys: string[] = []
   let dialogShows = 0
@@ -3315,6 +3806,7 @@ test("MCP sidebar shows statuses, collapses over two servers with independent st
   ]
   const context = makeContext({
     mcpServers: () => servers,
+    prefs: { activeTab: "mcp", collapsed: false },
     dialogShow: () => { dialogShows++ },
     storage: {
       store: (key: string, options: { initial: object }) => {
@@ -3331,25 +3823,24 @@ test("MCP sidebar shows statuses, collapses over two servers with independent st
     },
   })
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) => frame.includes("MCP") && frame.includes("alpha") && frame.includes("Sign in"))
+    await view.waitForFrame((frame) => frame.includes("MCP  5") && frame.includes("alpha") && frame.includes("Sign in"))
     const frame = view.captureCharFrame()
-    expect(frame).toContain("▼ MCP")
+    expect(frame).toContain("MCP  5")
+    expect(frame).toContain("SKILL  0")
+    expect(cell(view, "mcp-skill-bar.toggle")).toBe("▼")
     expect(frame).toContain("Connected")
     expect(frame).toContain("Error")
     expect(frame).toContain("Sign in")
     expect(frame).toContain("Disabled")
     expect(frame).toContain("Connecting")
-    expect(keys).toEqual(["settings", "mcpView"])
-
-    const header = view.renderer.root.findDescendantById("mcp-panel.header")!
-    await view.mockMouse.click(header.x + 1, header.y)
-    await view.waitForFrame((next) => next.includes("▶ MCP ⚙ (1 active, 2 errors)"))
-    expect(view.captureCharFrame()).not.toContain("alpha")
-    expect(stored.get("mcpView")).toEqual({ open: false })
+    expect(keys).toEqual(["settings"])
     expect(stored.get("settings")).toBeDefined()
 
-    await view.mockMouse.click(header.x + 1, header.y)
-    await view.waitForFrame((next) => next.includes("▼ MCP") && next.includes("alpha"))
+    await clickNode(view, "mcp-skill-bar.toggle")
+    await view.waitForFrame((next) => next.includes("▶"))
+    expect(view.captureCharFrame()).not.toContain("alpha")
+    await clickNode(view, "mcp-skill-bar.toggle")
+    await view.waitForFrame((next) => next.includes("▼") && next.includes("alpha"))
     const row = view.renderer.root.findDescendantById("mcp-panel.alpha")!
     await view.mockMouse.click(row.x + 1, row.y)
     await view.flush()
@@ -3357,7 +3848,7 @@ test("MCP sidebar shows statuses, collapses over two servers with independent st
   }, { width: 60, height: 20 })
 })
 
-test("clicking a failed or disabled MCP status link reconnects once while row clicks still dismiss its star", async () => {
+test("clicking a failed or disabled MCP status link reconnects once while row clicks still dismiss its used marker", async () => {
   const [rev, setRev] = createSignal(0)
   const messages: any[] = [
     { type: "user", text: "go" },
@@ -3376,10 +3867,11 @@ test("clicking a failed or disabled MCP status link reconnects once while row cl
   const context = makeContext({
     mcpServers: () => { rev(); return [...servers] },
     messages: () => { rev(); return messages },
+    prefs: { activeTab: "mcp", collapsed: false },
     mcpConnect: (input) => { calls.push(input); return inFlight },
   })
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} beta`) && frame.includes("Error"))
+    await waitUntil(view, () => rowDotState(view, "mcp-panel.beta") === "used" && view.captureCharFrame().includes("Error"))
     const status = (name: string) => view.renderer.root.findDescendantById(`mcp-panel.${name}.status`)!
     const clickStatus = async (name: string, button = 0) => {
       await view.mockMouse.click(status(name).x + 1, status(name).y, button)
@@ -3393,8 +3885,8 @@ test("clicking a failed or disabled MCP status link reconnects once while row cl
 
     await clickStatus("beta")
     expect(calls).toEqual([{ server: "beta", location: { directory: process.cwd() } }])
-    // Clicking the status link does not dismiss the used star, and stays guarded while pending.
-    expect(view.captureCharFrame()).toContain(`${USED_GLYPH} beta`)
+    // Clicking the status link does not dismiss the used marker, and stays guarded while pending.
+    expect(rowDotState(view, "mcp-panel.beta")).toBe("used")
     await clickStatus("beta")
     expect(calls.length).toBe(1)
 
@@ -3402,7 +3894,7 @@ test("clicking a failed or disabled MCP status link reconnects once while row cl
     await view.flush()
     const row = view.renderer.root.findDescendantById("mcp-panel.beta")!
     await view.mockMouse.click(row.x + 2, row.y, 0)
-    await view.waitForFrame((frame) => frame.includes("• beta") && !frame.includes(`${USED_GLYPH} beta`))
+    await waitUntil(view, () => rowIsIdle(view, "mcp-panel.beta"))
     expect(calls.length).toBe(1)
 
     // Disconnected (disabled) servers reconnect from the same status link.
@@ -3412,8 +3904,10 @@ test("clicking a failed or disabled MCP status link reconnects once while row cl
   }, { width: 60, height: 20 })
 })
 
-test("the MCP header gear opens the native MCP dialog without folding the panel", async () => {
+test("the merged gear opens the manager dialog with large centered settings without folding or dispatching", async () => {
   const dispatches: string[] = []
+  const dialogSetCalls: any[] = []
+  let dialogShows = 0
   const servers = [
     { name: "alpha", status: { status: "connected" } },
     { name: "beta", status: { status: "failed", error: "boom" } },
@@ -3421,28 +3915,35 @@ test("the MCP header gear opens the native MCP dialog without folding the panel"
   ]
   const context = makeContext({
     mcpServers: () => servers,
+    prefs: { activeTab: "mcp", collapsed: false },
     keymap: { dispatch: (id: string) => { dispatches.push(id) } },
+    dialogShow: () => { dialogShows++ },
+    dialogSet: (options) => { dialogSetCalls.push(options) },
   })
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) => frame.includes("▼ MCP ⚙") && frame.includes("alpha"))
-    const gear = () => view.renderer.root.findDescendantById("mcp-panel.manage")!
+    await view.waitForFrame((frame) => frame.includes("alpha") && frame.includes("MCP  3"))
+    const gear = () => view.renderer.root.findDescendantById("mcp-skill-bar.manage")!
     const clickGear = async (button = 0) => {
-      await view.mockMouse.click(gear().x, gear().y, button)
+      await view.mockMouse.click(gear().x + 1, gear().y, button)
       await view.flush()
     }
     await clickGear()
-    expect(dispatches).toEqual(["mcp.list"])
+    expect(dialogShows).toBe(1)
+    expect(dialogSetCalls).toEqual([{ size: "large", centered: true }])
+    expect((context as any).__dialogSetCalls).toEqual([{ size: "large", centered: true }])
+    expect(dispatches).toEqual([])
     expect(view.captureCharFrame()).toContain("alpha")
-    // Other buttons and the header toggle must not fire the icon action.
+    // Other buttons must not fire the icon action.
     await clickGear(2)
-    expect(dispatches).toEqual(["mcp.list"])
+    expect(dialogShows).toBe(1)
+    expect(dispatches).toEqual([])
     expect(view.captureCharFrame()).toContain("alpha")
 
-    const header = view.renderer.root.findDescendantById("mcp-panel.header")!
-    await view.mockMouse.click(header.x + 1, header.y, 0)
-    await view.waitForFrame((frame) => frame.includes("▶ MCP ⚙ (1 active, 1 error)"))
+    await clickNode(view, "mcp-skill-bar.toggle")
+    await view.waitForFrame((frame) => frame.includes("▶"))
     expect(view.captureCharFrame()).not.toContain("alpha")
-    expect(dispatches).toEqual(["mcp.list"])
+    expect(dialogShows).toBe(1)
+    expect(dispatches).toEqual([])
   }, { width: 60, height: 16 })
 })
 
@@ -3453,6 +3954,7 @@ test("a failed MCP reconnect click reports a toast and can be retried again", as
   let failures = 1
   const context = makeContext({
     mcpServers: () => servers,
+    prefs: { activeTab: "mcp", collapsed: false },
     toastShow: (options) => { toasts.push(options) },
     mcpConnect: async (input) => {
       calls.push(input)
@@ -3477,31 +3979,31 @@ test("a failed MCP reconnect click reports a toast and can be retried again", as
   }, { width: 60, height: 12 })
 })
 
-test("MCP used servers show a blue star, active calls take priority, and semantic name colors remain", async () => {
+test("MCP used servers show a blue bullet, active calls take priority, and semantic name colors remain", async () => {
   const [rev, setRev] = createSignal(0)
   const messages: any[] = [
     { type: "assistant", content: [{ type: "tool", name: "ide_index_ide_find_symbol", state: { status: "completed" } }] },
   ]
   const servers = [{ name: "ide_index", status: { status: "connected" } }]
-  const context = makeContext({ mcpServers: () => { rev(); return [...servers] }, messages: () => { rev(); return messages } })
+  const context = makeContext({ mcpServers: () => { rev(); return [...servers] }, messages: () => { rev(); return messages }, prefs: { activeTab: "mcp", collapsed: false } })
   const green = RGBA.fromHex("#22c55e")
   const error = RGBA.fromHex("#ff5555")
   const warning = RGBA.fromHex("#ffaa00")
   const usedBlue = RGBA.fromHex(USED_COLOR)
   context.theme.text.feedback.success.base = green
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} ide_index`) && frame.includes("Connected"))
+    await waitUntil(view, () => rowDotState(view, "mcp-panel.ide_index") === "used" && view.captureCharFrame().includes("Connected"))
     const spansOf = () => {
       const node = view.renderer.root.findDescendantById("mcp-panel.ide_index")!
       return view.captureSpans().lines[node.y].spans
     }
     const dotSpan = () => spansOf().find((span) => isDotText(span.text))!
     const nameSpan = () => spansOf().find((span) => span.text.includes("ide_index"))!
-    expect(dotSpan().text).toBe(USED_GLYPH)
+    expect(dotSpan().text).toBe("•")
     expect(dotSpan().fg.equals(usedBlue)).toBe(true)
     expect(nameSpan().fg.equals(white)).toBe(true)
 
-    // A running flattened tool name takes priority over the used star.
+    // A running flattened tool name takes priority over the used blue bullet.
     messages.push({ type: "assistant", content: [{ type: "tool", name: "ide_index_ide_file_structure", state: { status: "running" } }] })
     setRev(1)
     await view.waitForFrame((frame) => SPINNER_FRAMES.some((char) => frame.includes(`${char} ide_index`)))
@@ -3511,27 +4013,27 @@ test("MCP used servers show a blue star, active calls take priority, and semanti
 
     messages[1] = { type: "assistant", content: [{ type: "tool", name: "ide_index_ide_file_structure", state: { status: "completed" } }] }
     setRev(2)
-    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} ide_index`))
-    expect(dotSpan().text).toBe(USED_GLYPH)
+    await waitUntil(view, () => rowDotState(view, "mcp-panel.ide_index") === "used")
+    expect(dotSpan().text).toBe("•")
     expect(dotSpan().fg.equals(usedBlue)).toBe(true)
 
     servers[0] = { name: "ide_index", status: { status: "failed", error: "down" } }
     setRev(3)
     await view.waitForFrame((frame) => frame.includes("Error"))
-    expect(dotSpan().text).toBe(USED_GLYPH)
+    expect(dotSpan().text).toBe("•")
     expect(dotSpan().fg.equals(usedBlue)).toBe(true)
     expect(nameSpan().fg.equals(error)).toBe(true)
 
     servers[0] = { name: "ide_index", status: { status: "needs_auth", error: "login" } }
     setRev(4)
     await view.waitForFrame((frame) => frame.includes("Sign in"))
-    expect(dotSpan().text).toBe(USED_GLYPH)
+    expect(dotSpan().text).toBe("•")
     expect(dotSpan().fg.equals(usedBlue)).toBe(true)
     expect(nameSpan().fg.equals(warning)).toBe(true)
   }, { width: 60, height: 16 })
 })
 
-test("used MCP blue stars remain after the turn ends idle", async () => {
+test("used MCP blue bullets remain after the turn ends idle", async () => {
   const [rev, setRev] = createSignal(0)
   const messages: any[] = [
     {
@@ -3549,16 +4051,18 @@ test("used MCP blue stars remain after the turn ends idle", async () => {
   const context = makeContext({
     mcpServers: () => { rev(); return [...servers] },
     messages: () => { rev(); return messages },
+    prefs: { activeTab: "mcp", collapsed: false },
   })
   const usedBlue = RGBA.fromHex(USED_COLOR)
   context.theme.text.feedback.success.base = RGBA.fromHex("#22c55e")
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} pycharm`) && SPINNER_FRAMES.some((char) => frame.includes(`${char} websearch`)))
+    await waitUntil(view, () => rowDotState(view, "mcp-panel.pycharm") === "used"
+      && SPINNER_FRAMES.some((char) => view.captureCharFrame().includes(`${char} websearch`)))
     const dotOf = (name: string) => {
       const node = view.renderer.root.findDescendantById(`mcp-panel.${name}`)!
       return view.captureSpans().lines[node.y].spans.find((span) => isDotText(span.text))!
     }
-    expect(dotOf("pycharm").text).toBe(USED_GLYPH)
+    expect(dotOf("pycharm").text).toBe("•")
     expect(dotOf("pycharm").fg.equals(usedBlue)).toBe(true)
 
     messages[0] = {
@@ -3570,43 +4074,48 @@ test("used MCP blue stars remain after the turn ends idle", async () => {
     }
     messages.push({ type: "idle" })
     setRev(1)
-    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} pycharm`) && frame.includes(`${USED_GLYPH} websearch`))
+    await waitUntil(view, () => rowDotState(view, "mcp-panel.pycharm") === "used" && rowDotState(view, "mcp-panel.websearch") === "used")
     expect(view.captureCharFrame()).not.toMatch(new RegExp(`[${SPINNER_FRAMES.join("")}]`))
     expect(dotOf("pycharm").fg.equals(usedBlue)).toBe(true)
     expect(dotOf("websearch").fg.equals(usedBlue)).toBe(true)
   }, { width: 60, height: 16 })
 })
 
-test("MCP with two or fewer servers ignores persisted collapsed state", async () => {
+test("MCP with zero, one or two servers follows the unified collapsed state", async () => {
   const [rev, setRev] = createSignal(0)
-  const servers = [
+  const [servers, setServers] = createSignal([
     { name: "alpha", status: { status: "connected" } },
     { name: "beta", status: { status: "failed", error: "boom" } },
-  ]
+  ])
   const context = makeContext({
-    mcpServers: () => { rev(); return [...servers] },
-    storage: {
-      store: (key: string, options: { initial: object }) => {
-        const [state, setState] = createStore(key === "mcpView" ? { open: false } : structuredClone(options.initial))
-        return [state, async (update: (draft: any) => void) => { setState(produce(update)) }]
-      },
-    },
+    mcpServers: () => { rev(); return [...servers()] },
+    prefs: { activeTab: "mcp", collapsed: false },
   })
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) => frame.includes("alpha") && frame.includes("beta"))
-    let frame = view.captureCharFrame()
-    expect(frame).toContain("MCP")
-    expect(frame).not.toContain("▶")
-    expect(frame).not.toContain("active")
-    expect(frame).not.toContain("error")
-    expect(frame).toContain("alpha")
-    expect(frame).toContain("beta")
+    await view.waitForFrame((frame) => frame.includes("alpha") && frame.includes("beta") && frame.includes("MCP  2"))
+    expect(cell(view, "mcp-skill-bar.toggle")).toBe("▼")
+    await clickNode(view, "mcp-skill-bar.toggle")
+    await view.waitForFrame((frame) => frame.includes("▶"))
+    expect(view.captureCharFrame()).not.toContain("alpha")
 
-    servers.push({ name: "gamma", status: { status: "connected" } })
+    // Adding a third server while collapsed keeps the unified panel closed.
+    setServers([
+      ...servers(),
+      { name: "gamma", status: { status: "connected" } },
+    ])
     setRev(1)
-    await view.waitForFrame((next) => next.includes("▶ MCP ⚙ (2 active, 1 error)"))
-    frame = view.captureCharFrame()
-    expect(frame).not.toContain("alpha")
+    await view.waitForFrame((frame) => frame.includes("MCP  3") && frame.includes("▶"))
+    expect(view.captureCharFrame()).not.toContain("gamma")
+    await clickNode(view, "mcp-skill-bar.toggle")
+    await view.waitForFrame((frame) => frame.includes("▼") && frame.includes("gamma") && frame.includes("alpha"))
+
+    // Zero servers shares the same collapse affordance and empty state.
+    setServers([])
+    setRev(2)
+    await view.waitForFrame((frame) => frame.includes("MCP  0") && frame.includes("No MCP servers configured"))
+    await clickNode(view, "mcp-skill-bar.toggle")
+    await view.waitForFrame((frame) => frame.includes("▶"))
+    expect(view.captureCharFrame()).not.toContain("No MCP servers configured")
   }, { width: 60, height: 16 })
 })
 
@@ -3617,7 +4126,7 @@ test("MCP unused servers keep idle bulbs and failed/needs_auth semantic colors",
     { name: "gamma", status: { status: "needs_auth", error: "auth" } },
     { name: "delta", status: { status: "disabled" } },
   ]
-  const context = makeContext({ mcpServers: () => servers })
+  const context = makeContext({ mcpServers: () => servers, prefs: { activeTab: "mcp", collapsed: false } })
   const error = RGBA.fromHex("#ff5555")
   const warning = RGBA.fromHex("#ffaa00")
   const muted = RGBA.fromHex("#8b949e")
@@ -3647,22 +4156,22 @@ test("MCP unused servers keep idle bulbs and failed/needs_auth semantic colors",
   }, { width: 60, height: 16 })
 })
 
-test("MCP block renders above the Skills panel", async () => {
+test("the single merged bar switches content between MCP and SKILL by activeTab", async () => {
   const context = makeContext({
     skills: () => [{ id: "alpha", name: "Alpha", description: "Visible" }],
     mcpServers: () => [{ name: "srv", status: { status: "connected" } }],
   })
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) => frame.includes("MCP") && frame.includes("srv") && frame.includes("Skills"))
-    const lines = view.captureCharFrame().split("\n")
-    const mcpHeader = lines.findIndex((line) => line.trim().startsWith("MCP"))
-    const serverRow = lines.findIndex((line) => line.includes("srv"))
-    const skillsHeader = lines.findIndex((line) => line.includes("Skills"))
-    expect(mcpHeader).toBeGreaterThanOrEqual(0)
-    expect(serverRow).toBeGreaterThan(mcpHeader)
-    expect(skillsHeader).toBeGreaterThan(serverRow)
-    expect(lines[serverRow + 1].trim()).toBe("")
-    expect(skillsHeader).toBeGreaterThan(serverRow + 1)
+    await view.waitForFrame((frame) => frame.includes("Alpha"))
+    expect(view.captureCharFrame()).toContain("MCP  1")
+    expect(view.captureCharFrame()).toContain("SKILL  1")
+    expect(view.captureCharFrame()).not.toContain("srv")
+    await clickNode(view, "mcp-skill-bar.tab-mcp")
+    await view.waitForFrame((frame) => frame.includes("srv") && !frame.includes("Alpha"))
+    expect(view.captureCharFrame()).toContain("MCP  1")
+    expect(view.captureCharFrame()).toContain("SKILL  1")
+    await clickNode(view, "mcp-skill-bar.tab-skill")
+    await view.waitForFrame((frame) => frame.includes("Alpha") && !frame.includes("srv"))
   }, { width: 60, height: 16 })
 })
 
@@ -3719,7 +4228,7 @@ test("activity spinner animates while active and clears its 100ms timer when idl
   }
 })
 
-test("activity indicator prioritizes active animation, then used star, then idle color", async () => {
+test("activity indicator prioritizes active animation, then used bullet, then idle color", async () => {
   const [active, setActive] = createSignal(false)
   const [used, setUsed] = createSignal(false)
   const usedBlue = RGBA.fromHex(USED_COLOR)
@@ -3733,22 +4242,22 @@ test("activity indicator prioritizes active animation, then used star, then idle
     expect(view.captureSpans().lines[0].spans[0].fg.equals(white)).toBe(true)
 
     setUsed(true)
-    await view.waitForFrame((frame) => frame.includes(USED_GLYPH))
-    expect(view.captureSpans().lines[0].spans[0].fg.equals(usedBlue)).toBe(true)
+    await waitUntil(view, () => view.captureSpans().lines[0].spans[0].fg.equals(usedBlue))
+    expect(view.captureCharFrame().trim()).toBe("•")
 
     setActive(true)
     await view.waitForFrame((frame) => SPINNER_FRAMES.some((char) => frame.includes(char)))
     expect(view.captureSpans().lines[0].spans[0].fg.equals(green)).toBe(true)
 
     setActive(false)
-    await view.waitForFrame((frame) => frame.includes(USED_GLYPH))
-    expect(view.captureSpans().lines[0].spans[0].fg.equals(usedBlue)).toBe(true)
+    await waitUntil(view, () => view.captureSpans().lines[0].spans[0].fg.equals(usedBlue))
+    expect(view.captureCharFrame().trim()).toBe("•")
   } finally {
     view.renderer.destroy()
   }
 })
 
-test("clicking a used skill dismisses its blue star while keeping loaded state and preview action", async () => {
+test("clicking a used skill dismisses its blue marker while keeping loaded state and preview action", async () => {
   let dialogShows = 0
   const context = makeContext({
     skills: () => [{ id: "alpha", name: "Alpha", description: "Alpha" }],
@@ -3762,34 +4271,34 @@ test("clicking a used skill dismisses its blue star while keeping loaded state a
       },
       { type: "idle" },
     ],
-    prefs: { preview: "left-click", mention: "off" },
+    settings: { preview: "left-click", mention: "off" },
     dialogShow: () => { dialogShows++ },
   })
   const usedBlue = RGBA.fromHex(USED_COLOR)
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} Alpha`) && frame.includes("Skills (1 loaded · 1 visible)"))
+    await waitUntil(view, () => rowDotState(view, "skills-panel.alpha") === "used")
     const rowOf = () => {
       const node = view.renderer.root.findDescendantById("skills-panel.alpha")!
       return { node, spans: view.captureSpans().lines[node.y].spans }
     }
     const dotOf = (spans: any[]) => dotSpanOf(spans)
     let row = rowOf()
-    expect(dotCharOf(row.spans)).toBe(USED_GLYPH)
+    expect(dotCharOf(row.spans)).toBe("•")
     expect(dotOf(row.spans).fg.equals(usedBlue)).toBe(true)
 
     await view.mockMouse.click(row.node.x + 2, row.node.y, 0)
-    await view.waitForFrame((frame) => frame.includes("• Alpha"))
-    await view.flush()
+    await waitUntil(view, () => rowIsIdle(view, "skills-panel.alpha"))
     row = rowOf()
     expect(dotCharOf(row.spans)).toBe("•")
     expect(dotOf(row.spans).fg.equals(white)).toBe(true)
     expect(row.spans.find((span) => span.text.includes("Alpha"))!.fg.equals(white)).toBe(true)
-    expect(view.captureCharFrame()).toContain("Skills (1 loaded · 1 visible)")
+    expect(cell(view, "mcp-skill-bar.tab-skill.count")).toBe("1")
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
     expect(dialogShows).toBe(1)
   })
 })
 
-test("clicking a used skill still triggers mention and dismisses its blue star", async () => {
+test("clicking a used skill still triggers mention and dismisses its blue marker", async () => {
   const context = makeContext({
     skills: () => [{ id: "alpha", name: "Alpha", description: "Alpha" }],
     messages: () => [
@@ -3802,10 +4311,10 @@ test("clicking a used skill still triggers mention and dismisses its blue star",
       },
       { type: "idle" },
     ],
-    prefs: { preview: "off", mention: "right-click" },
+    settings: { preview: "off", mention: "right-click" },
   })
   await withSider(context, async (view, host) => {
-    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} Alpha`))
+    await waitUntil(view, () => rowDotState(view, "skills-panel.alpha") === "used")
     const row = view.renderer.root.findDescendantById("skills-panel.alpha")!
     await view.mockMouse.click(row.x + 2, row.y, 2)
     await view.waitFor(() => host.draft.skills.length === 1)
@@ -3816,11 +4325,11 @@ test("clicking a used skill still triggers mention and dismisses its blue star",
     const spans = view.captureSpans().lines[rowNow.y].spans
     expect(dotCharOf(spans)).toBe("•")
     expect(dotSpanOf(spans).fg.equals(white)).toBe(true)
-    expect(view.captureCharFrame()).toContain("Skills (1 loaded · 1 visible)")
+    expect(cell(view, "mcp-skill-bar.tab-skill.count")).toBe("1")
   })
 })
 
-test("dismissed skill animates on a pending reinvocation and shows its blue star again after completion", async () => {
+test("dismissed skill animates on a pending reinvocation and shows its blue bullet again after completion", async () => {
   const [messages, setMessages] = createSignal<any[]>([
     { type: "user", text: "go" },
     {
@@ -3835,13 +4344,13 @@ test("dismissed skill animates on a pending reinvocation and shows its blue star
   const context = makeContext({
     skills: () => [{ id: "alpha", name: "Alpha", description: "Alpha" }],
     messages,
-    prefs: { preview: "off", mention: "off" },
+    settings: { preview: "off", mention: "off" },
   })
   const green = RGBA.fromHex("#22c55e")
   context.theme.text.feedback.success.base = green
   const usedBlue = RGBA.fromHex(USED_COLOR)
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} Alpha`))
+    await waitUntil(view, () => rowDotState(view, "skills-panel.alpha") === "used")
     const dotOf = () => {
       const node = view.renderer.root.findDescendantById("skills-panel.alpha")!
       return view.captureSpans().lines[node.y].spans
@@ -3852,6 +4361,7 @@ test("dismissed skill animates on a pending reinvocation and shows its blue star
       await view.flush()
     }
     await clickRow()
+    await waitUntil(view, () => rowIsIdle(view, "skills-panel.alpha"))
     expect(dotCharOf(dotOf())).toBe("•")
     expect(dotSpanOf(dotOf()).fg.equals(white)).toBe(true)
 
@@ -3871,14 +4381,15 @@ test("dismissed skill animates on a pending reinvocation and shows its blue star
         content: [{ type: "text", text: '<skill_content name="alpha">' }],
       } }],
     }, { type: "idle" }])
-    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} Alpha`))
-    expect(dotCharOf(dotOf())).toBe(USED_GLYPH)
+    await waitUntil(view, () => rowDotState(view, "skills-panel.alpha") === "used")
+    expect(dotCharOf(dotOf())).toBe("•")
     expect(dotSpanOf(dotOf()).fg.equals(usedBlue)).toBe(true)
-    expect(view.captureCharFrame()).toContain("Skills (1 loaded · 1 visible)")
+    expect(cell(view, "mcp-skill-bar.tab-skill.count")).toBe("1")
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
   })
 })
 
-test("clicking used MCP rows dismisses stars, keeps semantic colors, and never folds header or opens dialog", async () => {
+test("clicking used MCP rows dismisses used markers, keeps semantic colors, and never folds header or opens dialog", async () => {
   let dialogShows = 0
   const messages = [
     {
@@ -3900,6 +4411,7 @@ test("clicking used MCP rows dismisses stars, keeps semantic colors, and never f
   const context = makeContext({
     mcpServers: () => servers,
     messages: () => messages,
+    prefs: { activeTab: "mcp", collapsed: false },
     dialogShow: () => { dialogShows++ },
   })
   const error = RGBA.fromHex("#ff5555")
@@ -3908,8 +4420,10 @@ test("clicking used MCP rows dismisses stars, keeps semantic colors, and never f
   context.theme.text.feedback.error.base = error
   context.theme.text.feedback.warning.base = warning
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) =>
-      frame.includes(`${USED_GLYPH} ide_index`) && frame.includes(`${USED_GLYPH} pycharm`) && frame.includes(`${USED_GLYPH} websearch`))
+    await waitUntil(view, () =>
+      rowDotState(view, "mcp-panel.ide_index") === "used"
+      && rowDotState(view, "mcp-panel.pycharm") === "used"
+      && rowDotState(view, "mcp-panel.websearch") === "used")
     const rowOf = (name: string) => {
       const node = view.renderer.root.findDescendantById(`mcp-panel.${name}`)!
       return { node, spans: view.captureSpans().lines[node.y].spans }
@@ -3930,18 +4444,18 @@ test("clicking used MCP rows dismisses stars, keeps semantic colors, and never f
     expect(dotChar("tts")).toBe("•")
     expect(dotOf("tts").fg.equals(white)).toBe(true)
 
-    // Connected used row returns to a white bulb with its label unchanged.
-    expect(dotChar("ide_index")).toBe(USED_GLYPH)
+    // Connected used row returns to a white bullet with its label unchanged.
+    expect(dotChar("ide_index")).toBe("•")
     expect(dotOf("ide_index").fg.equals(usedBlue)).toBe(true)
     await clickRow("ide_index")
-    await view.waitForFrame((frame) => frame.includes("• ide_index"))
+    await waitUntil(view, () => rowIsIdle(view, "mcp-panel.ide_index"))
     expect(dotChar("ide_index")).toBe("•")
     expect(dotOf("ide_index").fg.equals(white)).toBe(true)
     expect(view.captureCharFrame()).toContain("Connected")
 
     // Failed used row returns to its semantic error color and text.
     await clickRow("pycharm")
-    await view.waitForFrame((frame) => frame.includes("• pycharm"))
+    await waitUntil(view, () => rowIsIdle(view, "mcp-panel.pycharm"))
     expect(dotChar("pycharm")).toBe("•")
     expect(dotOf("pycharm").fg.equals(error)).toBe(true)
     expect(nameOf("pycharm").fg.equals(error)).toBe(true)
@@ -3949,19 +4463,20 @@ test("clicking used MCP rows dismisses stars, keeps semantic colors, and never f
 
     // Needs-auth used row returns to its semantic warning color and text.
     await clickRow("websearch")
-    await view.waitForFrame((frame) => frame.includes("• websearch"))
+    await waitUntil(view, () => rowIsIdle(view, "mcp-panel.websearch"))
     expect(dotChar("websearch")).toBe("•")
     expect(dotOf("websearch").fg.equals(warning)).toBe(true)
     expect(nameOf("websearch").fg.equals(warning)).toBe(true)
     expect(view.captureCharFrame()).toContain("Sign in")
 
-    expect(view.captureCharFrame()).toContain("▼ MCP")
-    expect(view.captureCharFrame()).not.toContain("▶ MCP")
+    expect(cell(view, "mcp-skill-bar.toggle")).toBe("▼")
+    expect(view.captureCharFrame()).not.toContain("▶")
+    expect(nodeOf(view, "mcp-panel.websearch")).toBeDefined()
     expect(dialogShows).toBe(0)
   })
 })
 
-test("MCP blue star returns after a new running call and after a new settled call", async () => {
+test("MCP blue bullet returns after a new running call and after a new settled call", async () => {
   const [messages, setMessages] = createSignal<any[]>([
     { type: "assistant", content: [{ type: "tool", name: "pycharm_get_python_environment", state: { status: "completed" } }] },
     { type: "idle" },
@@ -3969,12 +4484,13 @@ test("MCP blue star returns after a new running call and after a new settled cal
   const context = makeContext({
     mcpServers: () => [{ name: "pycharm", status: { status: "connected" } }],
     messages,
+    prefs: { activeTab: "mcp", collapsed: false },
   })
   const green = RGBA.fromHex("#22c55e")
   const usedBlue = RGBA.fromHex(USED_COLOR)
   context.theme.text.feedback.success.base = green
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} pycharm`))
+    await waitUntil(view, () => rowDotState(view, "mcp-panel.pycharm") === "used")
     const rowOf = () => {
       const node = view.renderer.root.findDescendantById("mcp-panel.pycharm")!
       return { node, spans: view.captureSpans().lines[node.y].spans }
@@ -4000,24 +4516,25 @@ test("MCP blue star returns after a new running call and after a new settled cal
       type: "assistant",
       content: [{ type: "tool", name: "pycharm_get_python_environment", state: { status: "completed" } }],
     }])
-    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} pycharm`))
-    expect(dotCharOf(dotSpansOf())).toBe(USED_GLYPH)
+    await waitUntil(view, () => rowDotState(view, "mcp-panel.pycharm") === "used")
+    expect(dotCharOf(dotSpansOf())).toBe("•")
     expect(dotSpanOf(dotSpansOf()).fg.equals(usedBlue)).toBe(true)
 
     // A new settled call without an observed running phase also clears dismissal.
     await clickRow()
+    await waitUntil(view, () => rowIsIdle(view, "mcp-panel.pycharm"))
     expect(dotCharOf(dotSpansOf())).toBe("•")
     setMessages([...messages(), {
       type: "assistant",
       content: [{ type: "tool", name: "pycharm_list_run_configurations", state: { status: "completed" } }],
     }])
-    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} pycharm`))
-    expect(dotCharOf(dotSpansOf())).toBe(USED_GLYPH)
+    await waitUntil(view, () => rowDotState(view, "mcp-panel.pycharm") === "used")
+    expect(dotCharOf(dotSpansOf())).toBe("•")
     expect(dotSpanOf(dotSpansOf()).fg.equals(usedBlue)).toBe(true)
   })
 })
 
-test("dismissed skill and MCP markers stay isolated per session", async () => {
+test("dismissed skill and MCP markers stay isolated per session across the merged tabs", async () => {
   let render!: (input: { sessionID: string }) => any
   const [sessionID, setSessionID] = createSignal("session-a")
   const histories = () => [
@@ -4038,44 +4555,44 @@ test("dismissed skill and MCP markers stay isolated per session", async () => {
     skills: () => [{ id: "alpha", name: "Alpha", description: "Alpha" }],
     messages: histories,
     mcpServers: () => [{ name: "pycharm", status: { status: "connected" } }],
-    prefs: { preview: "off", mention: "off" },
+    settings: { preview: "off", mention: "off" },
     slot: (claim) => { render = claim.render; return () => {} },
   })) as () => void
   const view = await testRender(() => (
     <box width="100%" height={12}>{createComponent(render, { get sessionID() { return sessionID() } })}</box>
   ), { width: 60, height: 16 })
   try {
-    const dotText = (id: string) => {
-      const node = view.renderer.root.findDescendantById(id)!
-      return dotCharOf(view.captureSpans().lines[node.y].spans)
-    }
-    const clickRow = async (id: string) => {
-      const node = view.renderer.root.findDescendantById(id)!
-      await view.mockMouse.click(node.x + 2, node.y, 0)
-      await view.flush()
-    }
-    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} Alpha`) && frame.includes(`${USED_GLYPH} pycharm`))
-    await clickRow("skills-panel.alpha")
-    await clickRow("mcp-panel.pycharm")
-    expect(dotText("skills-panel.alpha")).toBe("•")
-    expect(dotText("mcp-panel.pycharm")).toBe("•")
+    await waitUntil(view, () => rowDotState(view, "skills-panel.alpha") === "used")
+    await clickNode(view, "skills-panel.alpha")
+    expect(rowDotState(view, "skills-panel.alpha")).toBe("idle")
+    await clickNode(view, "mcp-skill-bar.tab-mcp")
+    await waitUntil(view, () => rowDotState(view, "mcp-panel.pycharm") === "used")
+    await clickNode(view, "mcp-panel.pycharm")
+    expect(rowDotState(view, "mcp-panel.pycharm")).toBe("idle")
+    await clickNode(view, "mcp-skill-bar.tab-skill")
+    await waitUntil(view, () => rowIsIdle(view, "skills-panel.alpha"))
+    expect(rowDotState(view, "skills-panel.alpha")).toBe("idle")
 
     setSessionID("session-b")
-    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} Alpha`) && frame.includes(`${USED_GLYPH} pycharm`))
-    expect(dotText("skills-panel.alpha")).toBe(USED_GLYPH)
-    expect(dotText("mcp-panel.pycharm")).toBe(USED_GLYPH)
+    await waitUntil(view, () => rowDotState(view, "skills-panel.alpha") === "used")
+    expect(rowDotState(view, "skills-panel.alpha")).toBe("used")
+    await clickNode(view, "mcp-skill-bar.tab-mcp")
+    await waitUntil(view, () => rowDotState(view, "mcp-panel.pycharm") === "used")
+    expect(rowDotState(view, "mcp-panel.pycharm")).toBe("used")
 
     setSessionID("session-a")
-    await view.waitForFrame((frame) => frame.includes("• Alpha") && frame.includes("• pycharm"))
-    expect(dotText("skills-panel.alpha")).toBe("•")
-    expect(dotText("mcp-panel.pycharm")).toBe("•")
+    await waitUntil(view, () => rowIsIdle(view, "mcp-panel.pycharm"))
+    expect(rowDotState(view, "mcp-panel.pycharm")).toBe("idle")
+    await clickNode(view, "mcp-skill-bar.tab-skill")
+    await waitUntil(view, () => rowIsIdle(view, "skills-panel.alpha"))
+    expect(rowDotState(view, "skills-panel.alpha")).toBe("idle")
   } finally {
     cleanup()
     view.renderer.destroy()
   }
 })
 
-test("compaction clears dismissed markers so reloaded skill and MCP stars return", async () => {
+test("compaction clears dismissed markers so reloaded skill and MCP markers return", async () => {
   const [messages, setMessages] = createSignal<any[]>([
     { type: "user", text: "go" },
     {
@@ -4094,23 +4611,16 @@ test("compaction clears dismissed markers so reloaded skill and MCP stars return
     skills: () => [{ id: "alpha", name: "Alpha", description: "Alpha" }],
     messages,
     mcpServers: () => [{ name: "pycharm", status: { status: "connected" } }],
-    prefs: { preview: "off", mention: "off" },
+    settings: { preview: "off", mention: "off" },
   })
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} Alpha`) && frame.includes(`${USED_GLYPH} pycharm`))
-    const clickRow = async (id: string) => {
-      const node = view.renderer.root.findDescendantById(id)!
-      await view.mockMouse.click(node.x + 2, node.y, 0)
-      await view.flush()
-    }
-    await clickRow("skills-panel.alpha")
-    await clickRow("mcp-panel.pycharm")
-    const dotText = (id: string) => {
-      const node = view.renderer.root.findDescendantById(id)!
-      return dotCharOf(view.captureSpans().lines[node.y].spans)
-    }
-    expect(dotText("skills-panel.alpha")).toBe("•")
-    expect(dotText("mcp-panel.pycharm")).toBe("•")
+    await waitUntil(view, () => rowDotState(view, "skills-panel.alpha") === "used")
+    await clickNode(view, "skills-panel.alpha")
+    expect(rowDotState(view, "skills-panel.alpha")).toBe("idle")
+    await clickNode(view, "mcp-skill-bar.tab-mcp")
+    await waitUntil(view, () => rowDotState(view, "mcp-panel.pycharm") === "used")
+    await clickNode(view, "mcp-panel.pycharm")
+    expect(rowDotState(view, "mcp-panel.pycharm")).toBe("idle")
 
     setMessages([...messages(), { id: "compact-done", type: "compaction", status: "completed" }, { type: "user", text: "again" }, {
       type: "assistant",
@@ -4122,9 +4632,11 @@ test("compaction clears dismissed markers so reloaded skill and MCP stars return
         { type: "tool", name: "pycharm_get_python_environment", state: { status: "completed" } },
       ],
     }, { type: "idle" }])
-    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} Alpha`) && frame.includes(`${USED_GLYPH} pycharm`))
-    expect(dotText("skills-panel.alpha")).toBe(USED_GLYPH)
-    expect(dotText("mcp-panel.pycharm")).toBe(USED_GLYPH)
+    await waitUntil(view, () => rowDotState(view, "mcp-panel.pycharm") === "used")
+    expect(rowDotState(view, "mcp-panel.pycharm")).toBe("used")
+    await clickNode(view, "mcp-skill-bar.tab-skill")
+    await waitUntil(view, () => rowDotState(view, "skills-panel.alpha") === "used")
+    expect(rowDotState(view, "skills-panel.alpha")).toBe("used")
   })
 })
 
@@ -4161,6 +4673,7 @@ test("parent MCP sidebar aggregates subagent invoking and used calls and syncs t
       rev()
       return sessionID === "session-1" ? parentMessages : histories[sessionID] ?? []
     },
+    prefs: { activeTab: "mcp", collapsed: false },
     messageInvalidate: (sessionID) => { invalidated.push(sessionID) },
     messageSync: async (sessionID) => { synced.push(sessionID) },
     messageList: async (input) => {
@@ -4169,10 +4682,11 @@ test("parent MCP sidebar aggregates subagent invoking and used calls and syncs t
     },
   })
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) =>
-      frame.includes(`${USED_GLYPH} ide_index`) &&
-      SPINNER_FRAMES.some((char) => frame.includes(`${char} pycharm`)))
+    await waitUntil(view, () =>
+      rowDotState(view, "mcp-panel.ide_index") === "used"
+      && SPINNER_FRAMES.some((char) => view.captureCharFrame().includes(`${char} pycharm`)))
     expect(view.captureCharFrame()).toContain("• tts")
+    expect(rowIsIdle(view, "mcp-panel.tts")).toBe(true)
     expect(invalidated).toEqual(["child-1"])
     expect(synced).toEqual(["child-1"])
     expect(historyRequests.filter((id) => id === "child-1")).toEqual(["child-1"])
@@ -4187,10 +4701,13 @@ test("parent MCP sidebar aggregates subagent invoking and used calls and syncs t
       },
     ]
     setRev(1)
-    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} pycharm`))
+    await waitUntil(view, () => rowDotState(view, "mcp-panel.ide_index") === "used"
+      && rowDotState(view, "mcp-panel.pycharm") === "used"
+      && rowIsIdle(view, "mcp-panel.tts")
+      && !SPINNER_FRAMES.some((char) => view.captureCharFrame().includes(char)))
     const frame = view.captureCharFrame()
-    expect(frame).toContain(`${USED_GLYPH} ide_index`)
-    expect(frame).toContain(`${USED_GLYPH} pycharm`)
+    expect(frame).toContain(`• ide_index`)
+    expect(frame).toContain(`• pycharm`)
     expect(frame).toContain("• tts")
     expect(SPINNER_FRAMES.some((char) => frame.includes(char))).toBe(false)
     // Reactive updates must not restart the invalidate/sync loop.
@@ -4239,11 +4756,11 @@ test("parent skills sidebar aggregates loaded and invoking skills from subagent 
     messages: (sessionID) => { rev(); return histories[sessionID] ?? [] },
   })
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) =>
-      frame.includes("Skills (1 loaded · 2 visible)") &&
-      normalizeDots(frame).includes("• Hidden Child") &&
-      SPINNER_FRAMES.some((char) => frame.includes(`${char} Running Child`)))
-    expect(view.captureCharFrame()).toContain("Visible")
+    await waitUntil(view, () =>
+      rowDotState(view, "skills-panel.hidden-child") === "used"
+      && SPINNER_FRAMES.some((char) => view.captureCharFrame().includes(`${char} Running Child`)))
+    expect(view.captureCharFrame()).toContain("• Visible")
+    expect(rowIsIdle(view, "skills-panel.visible")).toBe(true)
 
     histories["child-1"] = [
       histories["child-1"][0],
@@ -4263,15 +4780,15 @@ test("parent skills sidebar aggregates loaded and invoking skills from subagent 
       { type: "idle" },
     ]
     setRev(1)
-    await view.waitForFrame((frame) =>
-      frame.includes("Skills (2 loaded · 2 visible)") &&
-      normalizeDots(frame).includes("• Hidden Child") &&
-      normalizeDots(frame).includes("• Running Child") &&
-      !SPINNER_FRAMES.some((char) => frame.includes(char)))
+    await waitUntil(view, () =>
+      rowDotState(view, "skills-panel.hidden-child") === "used"
+      && rowDotState(view, "skills-panel.running-child") === "used"
+      && rowIsIdle(view, "skills-panel.visible")
+      && !SPINNER_FRAMES.some((char) => view.captureCharFrame().includes(char)))
   }, { width: 60, height: 16 })
 })
 
-test("a newly settled child MCP call clears the parent's dismissed star while parent calls stay intact", async () => {
+test("a newly settled child MCP call clears the parent's dismissed marker while parent calls stay intact", async () => {
   const [rev, setRev] = createSignal(0)
   const histories: Record<string, any[]> = {
     "session-1": [
@@ -4299,18 +4816,20 @@ test("a newly settled child MCP call clears the parent's dismissed star while pa
   const context = makeContext({
     mcpServers: () => { rev(); return [...servers] },
     messages: (sessionID) => { rev(); return histories[sessionID] ?? [] },
+    prefs: { activeTab: "mcp", collapsed: false },
   })
   const green = RGBA.fromHex("#22c55e")
   context.theme.text.feedback.success.base = green
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) =>
-      frame.includes(`${USED_GLYPH} ide_index`) &&
-      frame.includes(`${USED_GLYPH} tts`) &&
-      SPINNER_FRAMES.some((char) => frame.includes(`${char} websearch`)))
+    await waitUntil(view, () =>
+      rowDotState(view, "mcp-panel.ide_index") === "used"
+      && rowDotState(view, "mcp-panel.tts") === "used"
+      && SPINNER_FRAMES.some((char) => view.captureCharFrame().includes(`${char} websearch`)))
     const row = view.renderer.root.findDescendantById("mcp-panel.ide_index")!
     await view.mockMouse.click(row.x + 2, row.y, 0)
-    await view.waitForFrame((frame) => frame.includes("• ide_index"))
-    expect(view.captureCharFrame()).toContain(`${USED_GLYPH} tts`)
+    await waitUntil(view, () => rowIsIdle(view, "mcp-panel.ide_index"))
+    expect(view.captureCharFrame()).toContain(`• tts`)
+    expect(rowDotState(view, "mcp-panel.tts")).toBe("used")
 
     histories["child-1"] = [
       ...histories["child-1"],
@@ -4320,9 +4839,10 @@ test("a newly settled child MCP call clears the parent's dismissed star while pa
       },
     ]
     setRev(1)
-    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} ide_index`))
+    await waitUntil(view, () => rowDotState(view, "mcp-panel.ide_index") === "used")
     const frame = view.captureCharFrame()
-    expect(frame).toContain(`${USED_GLYPH} tts`)
+    expect(frame).toContain(`• tts`)
+    expect(rowDotState(view, "mcp-panel.tts")).toBe("used")
     expect(SPINNER_FRAMES.some((char) => frame.includes(`${char} websearch`))).toBe(true)
   }, { width: 60, height: 16 })
 })
@@ -4376,6 +4896,7 @@ test("nested subagent calls aggregate through message text fallback and skip anc
   const context = makeContext({
     mcpServers: () => [...servers],
     messages: (sessionID) => histories[sessionID] ?? [],
+    prefs: { activeTab: "mcp", collapsed: false },
     session: (sessionID) => ({
       agent: "build",
       location: context.location,
@@ -4387,11 +4908,11 @@ test("nested subagent calls aggregate through message text fallback and skip anc
     messageSync: async (sessionID) => { synced.push(sessionID) },
   })
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) =>
-      frame.includes(`${USED_GLYPH} tts`) &&
-      frame.includes(`${USED_GLYPH} pycharm`) &&
-      frame.includes(`${USED_GLYPH} ide_index`) &&
-      frame.includes(`${USED_GLYPH} websearch`))
+    await waitUntil(view, () =>
+      rowDotState(view, "mcp-panel.tts") === "used"
+      && rowDotState(view, "mcp-panel.pycharm") === "used"
+      && rowDotState(view, "mcp-panel.ide_index") === "used"
+      && rowDotState(view, "mcp-panel.websearch") === "used")
     expect([...new Set(invalidated)].sort()).toEqual(["child", "ses_grand", "sibling"])
     expect([...new Set(synced)].sort()).toEqual(["child", "ses_grand", "sibling"])
   }, { width: 60, height: 16, sessionID: "parent" })
@@ -4399,6 +4920,7 @@ test("nested subagent calls aggregate through message text fallback and skip anc
   const childContext = makeContext({
     mcpServers: () => [...servers],
     messages: (sessionID) => histories[sessionID] ?? [],
+    prefs: { activeTab: "mcp", collapsed: false },
     session: (sessionID) => ({
       agent: "build",
       location: childContext.location,
@@ -4408,19 +4930,20 @@ test("nested subagent calls aggregate through message text fallback and skip anc
     family: () => family,
   })
   await withPanel(childContext, async (view) => {
-    await view.waitForFrame((frame) =>
-      frame.includes(`${USED_GLYPH} pycharm`) &&
-      frame.includes(`${USED_GLYPH} ide_index`) &&
-      frame.includes("• tts") &&
-      frame.includes("• websearch"))
+    await waitUntil(view, () =>
+      rowDotState(view, "mcp-panel.pycharm") === "used"
+      && rowDotState(view, "mcp-panel.ide_index") === "used"
+      && rowIsIdle(view, "mcp-panel.tts")
+      && rowIsIdle(view, "mcp-panel.websearch"))
     const frame = view.captureCharFrame()
-    expect(frame).not.toContain(`${USED_GLYPH} tts`)
-    expect(frame).not.toContain(`${USED_GLYPH} websearch`)
+    expect(rowDotState(view, "mcp-panel.tts")).toBe("idle")
+    expect(rowDotState(view, "mcp-panel.websearch")).toBe("idle")
   }, { width: 60, height: 16, sessionID: "child" })
 
   const grandContext = makeContext({
     mcpServers: () => [...servers],
     messages: (sessionID) => histories[sessionID] ?? [],
+    prefs: { activeTab: "mcp", collapsed: false },
     session: (sessionID) => ({
       agent: "build",
       location: grandContext.location,
@@ -4430,12 +4953,12 @@ test("nested subagent calls aggregate through message text fallback and skip anc
     family: () => family,
   })
   await withPanel(grandContext, async (view) => {
-    await view.waitForFrame((frame) =>
-      frame.includes(`${USED_GLYPH} ide_index`) &&
-      frame.includes("• tts") &&
-      frame.includes("• pycharm") &&
-      frame.includes("• websearch"))
-    expect(view.captureCharFrame()).not.toContain(`${USED_GLYPH} pycharm`)
+    await waitUntil(view, () =>
+      rowDotState(view, "mcp-panel.ide_index") === "used"
+      && rowIsIdle(view, "mcp-panel.tts")
+      && rowIsIdle(view, "mcp-panel.pycharm")
+      && rowIsIdle(view, "mcp-panel.websearch"))
+    expect(rowDotState(view, "mcp-panel.pycharm")).toBe("idle")
   }, { width: 60, height: 16, sessionID: "ses_grand" })
 })
 
@@ -4463,14 +4986,15 @@ test("deleting a child session removes its contribution from the parent aggregat
   const context = makeContext({
     mcpServers: () => [...servers],
     messages: (sessionID) => histories[sessionID] ?? [],
+    prefs: { activeTab: "mcp", collapsed: false },
     messageSync: async (sessionID) => { synced.push(sessionID) },
     on: (name, callback) => { events.set(name, callback); return () => events.delete(name) },
   })
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} ide_index`) && frame.includes(`${USED_GLYPH} tts`))
+    await waitUntil(view, () => rowDotState(view, "mcp-panel.ide_index") === "used" && rowDotState(view, "mcp-panel.tts") === "used")
     events.get("session.deleted")!({ data: { sessionID: "child-1" } })
-    await view.waitForFrame((frame) => frame.includes("• ide_index") && frame.includes(`${USED_GLYPH} tts`))
-    expect(view.captureCharFrame()).not.toContain(`${USED_GLYPH} ide_index`)
+    await waitUntil(view, () => rowIsIdle(view, "mcp-panel.ide_index") && rowDotState(view, "mcp-panel.tts") === "used")
+    expect(rowDotState(view, "mcp-panel.ide_index")).toBe("idle")
     // Stale child history must not be re-synced or re-aggregated after deletion.
     expect(synced).toEqual(["child-1"])
   }, { width: 60, height: 16 })
@@ -4490,14 +5014,15 @@ test("session.created with parentID discovers and syncs a child even before a pa
   const context = makeContext({
     mcpServers: () => servers,
     messages: (sessionID) => histories[sessionID] ?? [],
+    prefs: { activeTab: "mcp", collapsed: false },
     messageInvalidate: (sessionID) => { invalidated.push(sessionID) },
     messageSync: async (sessionID) => { synced.push(sessionID) },
     on: (name, callback) => { events.set(name, callback); return () => events.delete(name) },
   })
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) => frame.includes("• ide_index"))
+    await waitUntil(view, () => rowIsIdle(view, "mcp-panel.ide_index"))
     events.get("session.created")!({ data: { sessionID: "child-new", parentID: "session-1" } })
-    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} ide_index`))
+    await waitUntil(view, () => rowDotState(view, "mcp-panel.ide_index") === "used")
     expect(invalidated).toEqual(["child-new"])
     expect(synced).toEqual(["child-new"])
   }, { width: 60, height: 12 })
@@ -4538,11 +5063,12 @@ test("parent MCP sidebar aggregates subagent Code Mode execute toolCalls into in
   const context = makeContext({
     mcpServers: () => { rev(); return [...servers] },
     messages: (sessionID) => { rev(); return histories[sessionID] ?? [] },
+    prefs: { activeTab: "mcp", collapsed: false },
   })
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) =>
-      SPINNER_FRAMES.some((char) => frame.includes(`${char} design_review`)) &&
-      frame.includes("• tts"))
+    await waitUntil(view, () =>
+      SPINNER_FRAMES.some((char) => view.captureCharFrame().includes(`${char} design_review`))
+      && rowIsIdle(view, "mcp-panel.tts"))
     expect(SPINNER_FRAMES.some((char) => view.captureCharFrame().includes(`${char} search`))).toBe(false)
 
     histories["child-1"] = [
@@ -4564,10 +5090,1928 @@ test("parent MCP sidebar aggregates subagent Code Mode execute toolCalls into in
       },
     ]
     setRev(1)
-    await view.waitForFrame((frame) => frame.includes(`${USED_GLYPH} design_review`))
+    await waitUntil(view, () => rowDotState(view, "mcp-panel.design_review") === "used"
+      && rowIsIdle(view, "mcp-panel.tts")
+      && !SPINNER_FRAMES.some((char) => view.captureCharFrame().includes(char)))
     const frame = view.captureCharFrame()
-    expect(frame).toContain(`${USED_GLYPH} design_review`)
+    expect(frame).toContain(`• design_review`)
     expect(frame).toContain("• tts")
     expect(SPINNER_FRAMES.some((char) => frame.includes(char))).toBe(false)
   }, { width: 60, height: 16 })
+})
+
+// --- T6b new feature / safety regressions -----------------------------------
+
+test("production defaults start collapsed on MCP with a single-line header and persist expand/tab in terminal memory", async () => {
+  const sharedInit = {
+    collapsed: true, activeTab: "mcp", switch: "on", scope: "model",
+    preview: "left-click", mention: "right-click", token: "listing", state: "on",
+  }
+  const [memory, setMemory] = createStore(sharedInit)
+  const makeProduction = () => makeContext({
+    useProductionDefaults: true,
+    skills: () => [{ id: "one", name: "One", description: "One" }],
+    storage: {
+      memory: () => [memory, (mutation: (draft: typeof sharedInit) => void) => setMemory(produce(mutation))],
+    },
+  })
+  await withPanel(makeProduction(), async (view) => {
+    await view.waitForFrame((frame) => frame.includes("▶") && frame.includes("MCP  0") && frame.includes("SKILL  1"))
+    expect(memory.collapsed).toBe(true)
+    expect(memory.activeTab).toBe("mcp")
+    const header = nodeOf(view, "mcp-skill-bar.header")
+    expect(header.height).toBe(1)
+    const lines = view.captureCharFrame().split("\n")
+    expect(lines[0]).toContain("MCP  0")
+    expect(lines[0]).toContain("SKILL  1")
+    expect(lines[1].trim()).toBe("")
+    expect(view.captureCharFrame()).not.toContain("No MCP servers configured")
+    expect(view.captureCharFrame()).not.toContain("One")
+    await clickNode(view, "mcp-skill-bar.toggle")
+    await view.waitForFrame((frame) => frame.includes("▼") && frame.includes("No MCP servers configured"))
+    expect(memory.collapsed).toBe(false)
+    expect(memory.activeTab).toBe("mcp")
+    await clickNode(view, "mcp-skill-bar.tab-skill")
+    await view.waitForFrame((frame) => frame.includes("One") && frame.includes("MCP  0"))
+    expect(memory.collapsed).toBe(false)
+    expect(memory.activeTab).toBe("skill")
+  }, { width: 60, height: 16 })
+
+  await withPanel(makeProduction(), async (view) => {
+    await view.waitForFrame((frame) => frame.includes("▼") && frame.includes("• One") && frame.includes("SKILL  1"))
+    expect(memory.collapsed).toBe(false)
+    expect(memory.activeTab).toBe("skill")
+    expect(view.captureCharFrame()).not.toContain("No MCP servers configured")
+  }, { width: 60, height: 16 })
+})
+
+test("computeHeaderLayout selects deterministic tiers and natural widths", () => {
+  // Two-digit counts (10, 12), left padding only + divider/refresh (+3): wide 36, medium 35, compact 31, minimal 21, fallback 16.
+  const wide2 = computeHeaderLayout({ width: 36, switchOn: true, mcpCount: 10, skillCount: 12 })
+  expect(wide2.tier).toBe("wide")
+  expect(wide2.naturalWidth).toBe(36)
+  expect(wide2.padX).toBe(1)
+  expect(wide2.showIcon).toBe(true)
+  expect(wide2.showCount).toBe(true)
+  expect(wide2.sepWidth).toBe(2)
+  expect(wide2.mcpLabel).toBe("MCP")
+  expect(wide2.skillLabel).toBe("SKILL")
+  expect(wide2.mcpCount).toBe("10")
+  expect(wide2.skillCount).toBe("12")
+  expect(wide2.gearWidth).toBe(2)
+  expect(wide2.dividerWidth).toBe(1)
+  expect(wide2.refreshWidth).toBe(2)
+
+  const medium2 = computeHeaderLayout({ width: 35, switchOn: true, mcpCount: 10, skillCount: 12 })
+  expect(medium2.tier).toBe("medium")
+  expect(medium2.naturalWidth).toBe(35)
+  expect(medium2.showIcon).toBe(true)
+  expect(medium2.showCount).toBe(true)
+  expect(medium2.sepWidth).toBe(1)
+
+  const compact2 = computeHeaderLayout({ width: 31, switchOn: true, mcpCount: 10, skillCount: 12 })
+  expect(compact2.tier).toBe("compact")
+  expect(compact2.naturalWidth).toBe(31)
+  expect(compact2.showIcon).toBe(false)
+  expect(compact2.showCount).toBe(true)
+  expect(compact2.sepWidth).toBe(1)
+
+  const minimal = computeHeaderLayout({ width: 21, switchOn: true, mcpCount: 10, skillCount: 12 })
+  expect(minimal.tier).toBe("minimal")
+  expect(minimal.naturalWidth).toBe(21)
+  expect(minimal.showIcon).toBe(false)
+  expect(minimal.showCount).toBe(false)
+
+  const fallback = computeHeaderLayout({ width: 20, switchOn: true, mcpCount: 10, skillCount: 12 })
+  expect(fallback.tier).toBe("minimal")
+  expect(fallback.padX).toBe(0)
+  expect(fallback.sepWidth).toBe(0)
+  expect(fallback.showIcon).toBe(false)
+  expect(fallback.showCount).toBe(false)
+  expect(fallback.dotSlotWidth).toBe(1)
+  expect(fallback.minSpacerWidth).toBe(0)
+  expect(fallback.naturalWidth).toBe(16)
+
+  // Three-digit counts: wide 38, medium 37, compact 33.
+  const wide3 = computeHeaderLayout({ width: 38, switchOn: true, mcpCount: 123, skillCount: 123 })
+  expect(wide3.tier).toBe("wide")
+  expect(wide3.naturalWidth).toBe(38)
+  expect(wide3.mcpCount).toBe("123")
+  expect(wide3.skillCount).toBe("123")
+  const medium3 = computeHeaderLayout({ width: 37, switchOn: true, mcpCount: 123, skillCount: 123 })
+  expect(medium3.tier).toBe("medium")
+  expect(medium3.naturalWidth).toBe(37)
+  const compact3 = computeHeaderLayout({ width: 33, switchOn: true, mcpCount: 123, skillCount: 123 })
+  expect(compact3.tier).toBe("compact")
+  expect(compact3.naturalWidth).toBe(33)
+
+  // 31 columns picks compact for two-digit counts (31 <= 31); 30 falls to minimal (21).
+  expect(computeHeaderLayout({ width: 31, switchOn: true, mcpCount: 99, skillCount: 99 }).tier).toBe("compact")
+  expect(computeHeaderLayout({ width: 30, switchOn: true, mcpCount: 99, skillCount: 99 }).tier).toBe("minimal")
+
+  // switch=off drops the SKILL badge and separator: wide natural = 2 + 11 + 2 + 1 + 1 + 2 + 2 = 21.
+  const noSkill = computeHeaderLayout({ width: 21, switchOn: false, mcpCount: 10, skillCount: 12 })
+  expect(noSkill.showSkillTab).toBe(false)
+  expect(noSkill.sepWidth).toBe(0)
+  expect(noSkill.naturalWidth).toBe(21)
+  expect(noSkill.tier).toBe("wide")
+  const noSkillCompact = computeHeaderLayout({ width: 19, switchOn: false, mcpCount: 10, skillCount: 12 })
+  expect(noSkillCompact.tier).toBe("compact")
+  expect(noSkillCompact.naturalWidth).toBe(19)
+  expect(noSkillCompact.sepWidth).toBe(0)
+})
+
+test("merged header geometry matches computeHeaderLayout at 37/36/32/22/21 columns and keeps the gear fixed when status changes", async () => {
+  const connectedServers = () => Array.from({ length: 10 }, (_, index) => ({
+    name: `server-${index}`, status: { status: "connected" },
+  }))
+  for (const width of [37, 36, 32, 22, 21]) {
+    const [servers, setServers] = createSignal(connectedServers())
+    const context = makeContext({
+      mcpServers: () => servers(),
+      skills: () => Array.from({ length: 12 }, (_, index) => ({ id: `skill-${index}`, name: `Skill ${index}`, description: "x" })),
+      prefs: { activeTab: "skill", collapsed: false },
+    })
+    await withPanel(context, async (view) => {
+      await view.waitForFrame((frame) => frame.includes("Skill 0") && frame.includes("MCP") && frame.includes("SKILL"))
+      const header = nodeOf(view, "mcp-skill-bar.header")
+      const layout = computeHeaderLayout({ width: header.width, switchOn: true, mcpCount: 10, skillCount: 12 })
+      if (layout.showCount) await view.waitForFrame((frame) => frame.includes("MCP  10") && frame.includes("SKILL  12"))
+      expect(layout.tier).toBe(width === 37 ? "wide" : width === 36 ? "medium" : width === 32 ? "compact" : "minimal")
+      expect(layout.naturalWidth).toBe(width === 37 ? 36 : width === 36 ? 35 : width === 32 ? 31 : width === 22 ? 21 : 16)
+      expect(header.height).toBe(1)
+      const line0 = () => view.captureCharFrame().split("\n")[header.y]
+
+      const assertBadge = (id: "mcp-skill-bar.tab-mcp" | "mcp-skill-bar.tab-skill", label: string, count: string, icon: string) => {
+        const tab = nodeOf(view, id) as any
+        // A hidden <Show> leaves a 1-column layout-slot placeholder; keep only real content children (in order).
+        const children = (tab.getChildren() as any[]).filter((child) => !String(child.id ?? "").startsWith("slot-layout-slot"))
+        expect(tab.width).toBe(badgeWidthOf(layout, label, count))
+        expect(tab.height).toBe(1)
+        expect(tab.y).toBe(header.y)
+        let index = 0
+        let labelX = tab.x + layout.padX
+        if (layout.showIcon) {
+          const iconNode = children[index++]
+          expect(iconNode.width).toBe(1)
+          expect(iconNode.x).toBe(labelX)
+          expect(sliceColumns(line0(), iconNode.x, 1)).toBe(icon)
+          const gap = children[index++]
+          expect(gap.width).toBe(1)
+          expect(gap.x).toBe(iconNode.x + 1)
+          labelX += 2
+        }
+        const labelNode = children[index++]
+        expect(labelNode.width).toBe(label.length)
+        expect(labelNode.x).toBe(labelX)
+        expect(labelNode.y).toBe(header.y)
+        expect(sliceColumns(line0(), labelNode.x, label.length)).toBe(label)
+        if (layout.showCount) {
+          const gap = children[index++]
+          expect(gap.width).toBe(1)
+          expect(gap.x).toBe(labelNode.x + label.length)
+          const pill = nodeOf(view, `${id}.count`) as any
+          expect(pill.width).toBe(count.length + 2)
+          expect(pill.x).toBe(labelNode.x + label.length + 1)
+          expect(pill.y).toBe(header.y)
+          expect(pill.height).toBe(1)
+          const countText = pill.getChildren()[0] as any
+          expect(countText.width).toBe(count.length)
+          expect(countText.x).toBe(pill.x + 1)
+          expect(sliceColumns(line0(), pill.x, pill.width).trim()).toBe(count)
+          index++
+        } else {
+          expect(view.renderer.root.findDescendantById(`${id}.count`)).toBeUndefined()
+        }
+        expect(index).toBe(children.length)
+      }
+      assertBadge("mcp-skill-bar.tab-mcp", "MCP", "10", "\u{29C9}")
+      assertBadge("mcp-skill-bar.tab-skill", "SKILL", "12", "\u{2756}")
+
+      const tabMcp = nodeOf(view, "mcp-skill-bar.tab-mcp")
+      const tabSkill = nodeOf(view, "mcp-skill-bar.tab-skill")
+      expect(tabSkill.x).toBe(tabMcp.x + tabMcp.width + layout.sepWidth)
+      expect(view.renderer.root.findDescendantById("mcp-skill-bar.tab-mcp.strip")).toBeUndefined()
+      expect(view.renderer.root.findDescendantById("mcp-skill-bar.tab-skill.strip")).toBeUndefined()
+      expect(line0()).not.toContain("(")
+      for (const id of ["mcp-skill-bar.toggle", "mcp-skill-bar.tab-mcp", "mcp-skill-bar.tab-skill", "mcp-skill-bar.status-dot", "mcp-skill-bar.manage"]) {
+        expect(nodeOf(view, id).y).toBe(header.y)
+        expect(nodeOf(view, id).height).toBe(1)
+      }
+      const manage = nodeOf(view, "mcp-skill-bar.manage")
+      expect(manage.x + manage.width).toBe(header.x + header.width)
+      const gearX = manage.x
+      // All-connected servers leave the status-dot slot blank without any Connected label.
+      const dotNode = nodeOf(view, "mcp-skill-bar.status-dot")
+      expect(dotNode.width).toBe(layout.dotSlotWidth)
+      expect(cell(view, "mcp-skill-bar.status-dot")).toBe("")
+      expect(sliceColumns(line0(), dotNode.x, dotNode.width).trim()).toBe("")
+      expect(line0()).not.toContain("•")
+      expect(line0()).not.toContain("Connected")
+      setServers([
+        ...connectedServers().slice(1),
+        { name: "server-bad", status: { status: "failed", error: "boom" } },
+      ])
+      await waitUntil(view, () => {
+        const spans = view.captureSpans().lines[header.y].spans
+        return spans.some((span) => span.text.includes("•") && span.fg.equals(context.theme.text.feedback.error.base))
+      })
+      expect(nodeOf(view, "mcp-skill-bar.manage").x).toBe(gearX)
+      expect(nodeOf(view, "mcp-skill-bar.status-dot").width).toBe(layout.dotSlotWidth)
+      expect(cell(view, "mcp-skill-bar.status-dot")).toBe("•")
+    }, { width, height: 16 })
+  }
+})
+
+test("status dot stays blank for zero or all-connected servers and keeps failed/needs_auth/disabled/pending colors", async () => {
+  const [servers, setServers] = createSignal<any[]>([])
+  const context = makeContext({
+    mcpServers: () => servers(),
+    skills: () => [{ id: "one", name: "One", description: "One" }],
+    prefs: { activeTab: "skill", collapsed: false },
+  })
+  const muted = RGBA.fromHex("#8b949e")
+  context.theme.text.muted = muted
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes("MCP  0") && frame.includes("SKILL  1"))
+    const header = nodeOf(view, "mcp-skill-bar.header")
+    const gearX = nodeOf(view, "mcp-skill-bar.manage").x
+    const dotSpan = () => view.captureSpans().lines[header.y].spans.find((span) => span.text.includes("•"))
+    const expectBlank = async () => {
+      await waitUntil(view, () => cell(view, "mcp-skill-bar.status-dot") === "" && dotSpan() === undefined)
+      const layout = computeHeaderLayout({ width: header.width, switchOn: true, mcpCount: servers().length, skillCount: 1 })
+      expect(nodeOf(view, "mcp-skill-bar.status-dot").width).toBe(layout.dotSlotWidth)
+      expect(view.captureCharFrame().split("\n")[header.y]).not.toContain("•")
+      expect(nodeOf(view, "mcp-skill-bar.manage").x).toBe(gearX)
+    }
+    const expectDot = async (color: RGBA) => {
+      await waitUntil(view, () => dotSpan()?.fg.equals(color) === true)
+      expect(cell(view, "mcp-skill-bar.status-dot")).toBe("•")
+      expect(nodeOf(view, "mcp-skill-bar.manage").x).toBe(gearX)
+    }
+
+    await expectBlank() // 0 servers
+    setServers([{ name: "alpha", status: { status: "connected" } }])
+    await expectBlank() // all connected
+    setServers([{ name: "alpha", status: { status: "connected" } }, { name: "beta", status: { status: "disabled" } }])
+    await expectDot(muted)
+    setServers([{ name: "alpha", status: { status: "connected" } }, { name: "beta", status: { status: "pending" } }])
+    await expectDot(muted)
+    setServers([{ name: "alpha", status: { status: "needs_auth", error: "login" } }])
+    await expectDot(context.theme.text.feedback.warning.base)
+    setServers([
+      { name: "alpha", status: { status: "connected" } },
+      { name: "beta", status: { status: "failed", error: "boom" } },
+      { name: "gamma", status: { status: "needs_auth", error: "login" } },
+    ])
+    await expectDot(context.theme.text.feedback.error.base)
+    setServers([{ name: "alpha", status: { status: "connected" } }])
+    await expectBlank()
+  }, { width: 60, height: 12 })
+})
+
+test("MCP purple and SKILL green badge colors, hover mixing, bold selection and gear hover follow theme tokens", async () => {
+  const raised = RGBA.fromHex("#21262d")
+  const textBase = RGBA.fromHex("#e6edf3")
+  const textMuted = RGBA.fromHex("#8b949e")
+  const bgBase = RGBA.fromHex("#0d1117")
+  const green = RGBA.fromHex("#22c55e")
+  const accent = {
+    100: RGBA.fromHex("#eadcf7"), 200: RGBA.fromHex("#c792ea"), 300: RGBA.fromHex("#b07be0"),
+    400: RGBA.fromHex("#9d7cd8"), 500: RGBA.fromHex("#7e5cc4"), 600: RGBA.fromHex("#6548a8"),
+    700: RGBA.fromHex("#4d3784"), 800: RGBA.fromHex("#35265e"), 900: RGBA.fromHex("#1f1738"),
+  }
+  const context = makeContext({
+    skills: () => [{ id: "one", name: "One", description: "One" }],
+  })
+  context.theme.hue.accent = accent
+  context.theme.background.base = bgBase
+  context.theme.background.raised = { base: raised, high: RGBA.fromHex("#30363d"), max: RGBA.fromHex("#3d444d") }
+  context.theme.text.feedback.success.base = green
+  Object.assign(context.theme.text, { base: textBase, muted: textMuted })
+  const mcpSelectedBg = accent[200]
+  const mcpUnselectedBg = mixRgba(bgBase, accent[400], 0.30)
+  const mcpHoverSelectedBg = mixRgba(mcpSelectedBg, accent[300], 0.25)
+  const mcpHoverUnselectedBg = mixRgba(mcpUnselectedBg, accent[400], 0.20)
+  const mcpSelectedFg = pickContrastColor(mcpSelectedBg, [bgBase, textBase, accent[900]])
+  const mcpSelectedCountBg = mixRgba(mcpSelectedBg, accent[600], 0.32)
+  const mcpSelectedCountFg = pickContrastColor(mcpSelectedCountBg, [bgBase, textBase, accent[900], accent[100]])
+  const mcpUnselectedRawFg = pickContrastColor(mcpUnselectedBg, [accent[200], accent[800], accent[900]])
+  const mcpUnselectedFg = (hovered: boolean) => mixRgba(mcpUnselectedRawFg, mcpUnselectedBg, hovered ? 0.15 : 0.35)
+  const mcpUnselectedCountBg = (hovered: boolean) => mixRgba(hovered ? mcpHoverUnselectedBg : mcpUnselectedBg, accent[600], 0.35)
+  const mcpUnselectedCountFg = (hovered: boolean) => mcpUnselectedFg(hovered)
+  const skillSelectedBg = green
+  const skillUnselectedBg = mixRgba(bgBase, green, 0.26)
+  const skillHoverSelectedBg = mixRgba(skillSelectedBg, textBase, 0.15)
+  const skillHoverUnselectedBg = mixRgba(skillUnselectedBg, green, 0.20)
+  const skillSelectedFg = pickContrastColor(skillSelectedBg, [bgBase, textBase])
+  const skillSelectedCountBg = mixRgba(skillSelectedBg, bgBase, 0.32)
+  const skillSelectedCountFg = pickContrastColor(skillSelectedCountBg, [bgBase, textBase])
+  const skillUnselectedRawFg = pickContrastColor(skillUnselectedBg, [green, mixRgba(green, textBase, 0.55)])
+  const skillUnselectedFg = (hovered: boolean) => mixRgba(skillUnselectedRawFg, skillUnselectedBg, hovered ? 0.15 : 0.35)
+  const skillUnselectedCountBg = (hovered: boolean) => mixRgba(hovered ? skillHoverUnselectedBg : skillUnselectedBg, green, 0.35)
+  const skillUnselectedCountFg = (hovered: boolean) => skillUnselectedFg(hovered)
+  type BadgeState = "selected" | "unselected" | "selected-hover" | "unselected-hover"
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes("SKILL  1") && frame.includes("• One"))
+    const header = nodeOf(view, "mcp-skill-bar.header")
+    const headerSpans = () => view.captureSpans().lines[header.y].spans
+    const spanOf = (text: string) => headerSpans().find((span) => span.text.includes(text))!
+    const labelSpan = (label: string) => headerSpans().find((span) => span.text.trim() === label)!
+    const expectMcp = (state: BadgeState) => {
+      const selected = state.startsWith("selected")
+      const hovered = state.endsWith("hover")
+      const bg = selected ? (hovered ? mcpHoverSelectedBg : mcpSelectedBg) : (hovered ? mcpHoverUnselectedBg : mcpUnselectedBg)
+      const fg = selected ? mcpSelectedFg : mcpUnselectedFg(hovered)
+      const countBg = selected ? mcpSelectedCountBg : mcpUnselectedCountBg(hovered)
+      const countFg = selected ? mcpSelectedCountFg : mcpUnselectedCountFg(hovered)
+      const tab = nodeOf(view, "mcp-skill-bar.tab-mcp")
+      const count = nodeOf(view, "mcp-skill-bar.tab-mcp.count")
+      expect(tab.backgroundColor.equals(bg)).toBe(true)
+      expect(count.backgroundColor.equals(countBg)).toBe(true)
+      expect(labelSpan("MCP").fg.equals(fg)).toBe(true)
+      expect(spanOf("\u{29C9}").fg.equals(fg)).toBe(true)
+      expect((spanOf("\u{29C9}").attributes & TextAttributes.BOLD) !== 0).toBe(true)
+      expect(spanOf("0").fg.equals(countFg)).toBe(true)
+      const bold = (labelSpan("MCP").attributes & TextAttributes.BOLD) !== 0
+      expect(bold).toBe(selected)
+    }
+    const expectSkill = (state: BadgeState) => {
+      const selected = state.startsWith("selected")
+      const hovered = state.endsWith("hover")
+      const bg = selected ? (hovered ? skillHoverSelectedBg : skillSelectedBg) : (hovered ? skillHoverUnselectedBg : skillUnselectedBg)
+      const fg = selected ? skillSelectedFg : skillUnselectedFg(hovered)
+      const countBg = selected ? skillSelectedCountBg : skillUnselectedCountBg(hovered)
+      const countFg = selected ? skillSelectedCountFg : skillUnselectedCountFg(hovered)
+      const tab = nodeOf(view, "mcp-skill-bar.tab-skill")
+      const count = nodeOf(view, "mcp-skill-bar.tab-skill.count")
+      expect(tab.backgroundColor.equals(bg)).toBe(true)
+      expect(count.backgroundColor.equals(countBg)).toBe(true)
+      expect(labelSpan("SKILL").fg.equals(fg)).toBe(true)
+      expect(spanOf("\u{2756}").fg.equals(fg)).toBe(true)
+      expect((spanOf("\u{2756}").attributes & TextAttributes.BOLD) !== 0).toBe(true)
+      expect(spanOf("1").fg.equals(countFg)).toBe(true)
+      const bold = (labelSpan("SKILL").attributes & TextAttributes.BOLD) !== 0
+      expect(bold).toBe(selected)
+    }
+
+    // Default activeTab is skill: SKILL is selected bright green, MCP is dim purple.
+    expectMcp("unselected")
+    expectSkill("selected")
+    expect(spanOf("\u{29C9}")).toBeDefined()
+    expect(spanOf("\u{2756}")).toBeDefined()
+    // Selected badges are visibly brighter and higher-contrast than unselected badges on the dark theme.
+    expect(relativeLuminance(mcpSelectedBg)).toBeGreaterThan(relativeLuminance(mcpUnselectedBg))
+    expect(relativeLuminance(skillSelectedBg)).toBeGreaterThan(relativeLuminance(skillUnselectedBg))
+    expect(contrastRatio(mcpSelectedFg, mcpSelectedBg)).toBeGreaterThan(contrastRatio(mcpUnselectedFg(false), mcpUnselectedBg))
+    expect(contrastRatio(skillSelectedFg, skillSelectedBg)).toBeGreaterThan(contrastRatio(skillUnselectedFg(false), skillUnselectedBg))
+
+    // Clicking MCP moves the bright highlight to MCP and dims SKILL.
+    await clickNode(view, "mcp-skill-bar.tab-mcp")
+    await view.waitForFrame((frame) => frame.includes("No MCP servers configured"))
+    expectMcp("selected")
+    expectSkill("unselected")
+    await clickNode(view, "mcp-skill-bar.tab-skill")
+    await view.waitForFrame((frame) => frame.includes("• One"))
+
+    // Hovering the selected SKILL badge lightens it slightly; it stays bold.
+    const tabSkill = nodeOf(view, "mcp-skill-bar.tab-skill")
+    const tabMcp = nodeOf(view, "mcp-skill-bar.tab-mcp")
+    const manage = nodeOf(view, "mcp-skill-bar.manage") as any
+    await view.mockMouse.moveTo(tabSkill.x + 2, tabSkill.y)
+    await view.flush()
+    expectSkill("selected-hover")
+    await view.mockMouse.moveTo(tabSkill.x + tabSkill.width - 1, tabSkill.y)
+    await view.flush()
+    expectSkill("selected-hover")
+    expectMcp("unselected")
+
+    // Hovering unselected MCP lightens its tint and foreground; SKILL returns to its resting highlight.
+    await view.mockMouse.moveTo(tabMcp.x + 2, tabMcp.y)
+    await view.flush()
+    expectMcp("unselected-hover")
+    expectSkill("selected")
+    await view.mockMouse.moveTo(tabMcp.x, tabMcp.y)
+    await view.flush()
+    expectMcp("unselected-hover")
+    await view.mockMouse.moveTo(manage.x - 2, manage.y)
+    await view.flush()
+    expectMcp("unselected")
+    expectSkill("selected")
+
+    // Gear hover uses raised background and base foreground; leaving clears all hover.
+    await view.mockMouse.moveTo(manage.x + 1, manage.y)
+    await view.flush()
+    expect(manage.backgroundColor.equals(raised)).toBe(true)
+    expect(spanOf("⚙").fg.equals(textBase)).toBe(true)
+    await view.mockMouse.moveTo(manage.x - 2, manage.y)
+    await view.flush()
+    expect(manage.backgroundColor?.equals(raised) ?? false).toBe(false)
+    expect(spanOf("⚙").fg.equals(textMuted)).toBe(true)
+    expectMcp("unselected")
+    expectSkill("selected")
+  }, { width: 60, height: 16 })
+})
+
+test.each(["mcp", "skill"] as const)("activeTab %s renders the selected badge bright/bold and the other badge dimmed/non-bold", async (activeTab) => {
+  const bgBase = RGBA.fromHex("#0d1117")
+  const textBase = RGBA.fromHex("#e6edf3")
+  const green = RGBA.fromHex("#22c55e")
+  const accent = {
+    100: RGBA.fromHex("#eadcf7"), 200: RGBA.fromHex("#c792ea"), 300: RGBA.fromHex("#b07be0"),
+    400: RGBA.fromHex("#9d7cd8"), 500: RGBA.fromHex("#7e5cc4"), 600: RGBA.fromHex("#6548a8"),
+    700: RGBA.fromHex("#4d3784"), 800: RGBA.fromHex("#35265e"), 900: RGBA.fromHex("#1f1738"),
+  }
+  const context = makeContext({
+    skills: () => [{ id: "one", name: "One", description: "One" }],
+    mcpServers: () => [{ name: "srv-a", status: { status: "connected" } }, { name: "srv-b", status: { status: "connected" } }],
+    prefs: { activeTab, collapsed: false },
+  })
+  context.theme.hue.accent = accent
+  context.theme.background.base = bgBase
+  context.theme.text.feedback.success.base = green
+  Object.assign(context.theme.text, { base: textBase })
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes("MCP  2") && frame.includes("SKILL  1"))
+    const header = nodeOf(view, "mcp-skill-bar.header")
+    const headerSpans = () => view.captureSpans().lines[header.y].spans
+    const spanOf = (text: string) => headerSpans().find((span) => span.text.includes(text))!
+    const labelSpan = (label: string) => headerSpans().find((span) => span.text.trim() === label)!
+    const expectMcp = (selected: boolean) => {
+      const tab = nodeOf(view, "mcp-skill-bar.tab-mcp")
+      expect((labelSpan("MCP").attributes & TextAttributes.BOLD) !== 0).toBe(selected)
+      if (selected) {
+        const selectedBg = accent[200]
+        const countBg = mixRgba(selectedBg, accent[600], 0.32)
+        expect(tab.backgroundColor.equals(selectedBg)).toBe(true)
+        expect(labelSpan("MCP").fg.equals(pickContrastColor(selectedBg, [bgBase, textBase, accent[900]]))).toBe(true)
+        expect(spanOf("2").fg.equals(pickContrastColor(countBg, [bgBase, textBase, accent[900], accent[100]]))).toBe(true)
+      } else {
+        const unselectedBg = mixRgba(bgBase, accent[400], 0.30)
+        const rawFg = pickContrastColor(unselectedBg, [accent[200], accent[800], accent[900]])
+        const fg = mixRgba(rawFg, unselectedBg, 0.35)
+        expect(tab.backgroundColor.equals(unselectedBg)).toBe(true)
+        expect(labelSpan("MCP").fg.equals(fg)).toBe(true)
+        expect(spanOf("2").fg.equals(fg)).toBe(true)
+      }
+    }
+    const expectSkill = (selected: boolean) => {
+      const tab = nodeOf(view, "mcp-skill-bar.tab-skill")
+      expect((labelSpan("SKILL").attributes & TextAttributes.BOLD) !== 0).toBe(selected)
+      if (selected) {
+        const selectedBg = green
+        const countBg = mixRgba(selectedBg, bgBase, 0.32)
+        expect(tab.backgroundColor.equals(selectedBg)).toBe(true)
+        expect(labelSpan("SKILL").fg.equals(pickContrastColor(selectedBg, [bgBase, textBase]))).toBe(true)
+        expect(spanOf("1").fg.equals(pickContrastColor(countBg, [bgBase, textBase]))).toBe(true)
+      } else {
+        const unselectedBg = mixRgba(bgBase, green, 0.26)
+        const rawFg = pickContrastColor(unselectedBg, [green, mixRgba(green, textBase, 0.55)])
+        const fg = mixRgba(rawFg, unselectedBg, 0.35)
+        expect(tab.backgroundColor.equals(unselectedBg)).toBe(true)
+        expect(labelSpan("SKILL").fg.equals(fg)).toBe(true)
+        expect(spanOf("1").fg.equals(fg)).toBe(true)
+      }
+    }
+    expectMcp(activeTab === "mcp")
+    expectSkill(activeTab === "skill")
+    const selectedBg = activeTab === "mcp" ? accent[200] : green
+    const unselectedBg = activeTab === "mcp" ? mixRgba(bgBase, accent[400], 0.30) : mixRgba(bgBase, green, 0.26)
+    expect(relativeLuminance(selectedBg)).toBeGreaterThan(relativeLuminance(unselectedBg))
+  }, { width: 50, height: 12 })
+})
+
+test("switch=off hides SKILL and disables tab.skill in the raw global layer while the dialog still reaches SKILL management", async () => {
+  const sharedInit = {
+    collapsed: false, activeTab: "skill", switch: "on", scope: "model",
+    preview: "left-click", mention: "right-click", token: "listing", state: "on",
+  }
+  const [memory, setMemory] = createStore(sharedInit)
+  const context = makeContext({
+    skills: () => [{ id: "one", name: "One", description: "One" }],
+    settings: { switch: "off" },
+    storage: {
+      memory: () => [memory, (mutation: (draft: typeof sharedInit) => void) => setMemory(produce(mutation))],
+    },
+  })
+  await withSider(context, async (view, host) => {
+    await view.waitForFrame((frame) => frame.includes("MCP  0") && frame.includes("No MCP servers configured"))
+    expect(memory.activeTab).toBe("mcp")
+    expect(view.captureCharFrame()).not.toContain("SKILL ")
+    expect(view.renderer.root.findDescendantById("mcp-skill-bar.tab-skill")).toBeUndefined()
+    expect(view.renderer.root.findDescendantById("mcp-skill-bar.tab-mcp")).toBeDefined()
+    expect(view.renderer.root.findDescendantById("mcp-skill-bar.manage")).toBeDefined()
+    const global = host.rawLayers().find((layer) => layer.mode === "global")!
+    expect(global).toBeDefined()
+    const tabSkill = global.commands?.find((command) => command.id === "opencode-skills-mcp-tui.tab.skill")
+    expect(tabSkill).toBeDefined()
+    expect(tabSkill!.enabled?.()).toBe(false)
+    // The filtered runtime command list omits the disabled command.
+    expect(context.keymap.commands().find((command) => command.id === "opencode-skills-mcp-tui.tab.skill")).toBeUndefined()
+
+    host.open()
+    await view.waitForFrame((frame) => frame.includes("Show sidebar") && frame.includes("Display scope"))
+    expect(nodeOf(view, "manager-dialog.nav.skill")).toBeDefined()
+    view.mockInput.pressKey("TAB")
+    await view.flush()
+    view.mockInput.pressKey("TAB")
+    await view.waitForFrame((frame) => frame.includes("skills · proj "))
+    expect(nodeOf(view, "manager-skill.one")).toBeDefined()
+    expect(nodeOf(view, "manager-skill.add")).toBeDefined()
+  })
+})
+
+test("zero MCP servers keep MCP 0, the empty state, gear access and the native manager entry", async () => {
+  const context = makeContext({
+    mcpServers: () => [],
+    prefs: { activeTab: "mcp", collapsed: false },
+  })
+  await withSider(context, async (view, host) => {
+    await view.waitForFrame((frame) => frame.includes("MCP  0") && frame.includes("No MCP servers configured"))
+    expect(cell(view, "mcp-skill-bar.toggle")).toBe("▼")
+    expect(view.renderer.root.findDescendantById("mcp-skill-bar.manage")).toBeDefined()
+    await clickNode(view, "mcp-skill-bar.manage")
+    await view.waitForFrame((frame) => frame.includes("0 active · 0 errors · 0/0 servers"))
+    expect(nodeOf(view, "manager-mcp.native")).toBeDefined()
+    expect(cell(view, "manager-mcp.native")).toBe("Open native MCP management")
+    view.mockInput.pressEnter()
+    await view.waitFor(() => host.dispatches.includes("mcp.list"))
+    await view.flush()
+    expect(view.renderer.root.findDescendantById("manager-dialog.nav")).toBeUndefined()
+    expect(host.dispatches.at(-1)).toBe("mcp.list")
+  })
+})
+
+test("native MCP entry runs clearSelection, dialog.clear then dispatch(mcp.list) strictly in order without nested dialogs", async () => {
+  const order: string[] = []
+  const forbidden: string[] = []
+  const layers: (() => KeymapLayer)[] = []
+  let dialogRender: (() => any) | undefined
+  const context = makeContext({
+    prefs: { activeTab: "mcp", collapsed: false },
+    clearSelection: () => { order.push("clearSelection") },
+    onDialogShow: (render) => { dialogRender = render },
+    onDialogClear: () => { order.push("dialog.clear") },
+    keymap: {
+      layer: (factory) => { layers.push(factory) },
+      dispatch: (id) => { order.push(`dispatch:${id}`) },
+      commands: () => [],
+    },
+  })
+  const dialog = context.ui.dialog as any
+  for (const name of ["confirm", "prompt", "select", "alert"]) {
+    dialog[name] = () => { forbidden.push(name); order.push(`dialog.${name}`) }
+  }
+  const cleanup = plugin.setup!(context) as () => void
+  let view: Awaited<ReturnType<typeof testRender>> | undefined
+  try {
+    const global = layers.map((factory) => factory()).find((layer) => layer.mode === "global")!
+    expect(global).toBeDefined()
+    const manage = global.commands!.find((command) => command.id === "opencode-skills-mcp-tui.manage")!
+    manage.run!()
+    expect(dialogRender).toBeDefined()
+    view = await testRender(() => <box width="100%" height="24">{dialogRender!()}</box>, { width: 80, height: 26 })
+    await view.waitForFrame((frame) => frame.includes("Open native MCP management"))
+    const modal = layers.map((factory) => factory()).find((layer) => layer.mode === "modal" && layer.priority === 10)!
+    expect(modal).toBeDefined()
+    const returnCommand = modal.commands!.find((command) => typeof command.bind === "string" && command.bind.split(",").includes("return"))!
+    expect(returnCommand).toBeDefined()
+    order.length = 0
+    returnCommand.run!()
+    expect(order).toEqual(["clearSelection", "dialog.clear", "dispatch:mcp.list"])
+    expect(forbidden).toEqual([])
+  } finally {
+    cleanup()
+    view?.renderer.destroy()
+  }
+})
+
+test("modal keymap layer is registered once with a stable id-less command array and settings keys work while idle", async () => {
+  const context = makeContext({ skills: () => [{ id: "one", name: "One", description: "One" }] })
+  await withSider(context, async (view, host) => {
+    host.open()
+    await view.waitForFrame((frame) => frame.includes("Show sidebar") && frame.includes("Display scope"))
+    expect(view.captureCharFrame()).not.toContain("MCP & Skills")
+    expect(nodeOf(view, "manager-dialog.nav")).toBeDefined()
+    expect(host.rawLayers().filter((layer) => layer.mode === "modal")).toHaveLength(1)
+    const modal = modalLayerOf(host)!
+    const commands = modal.commands!
+    expect(commands).toHaveLength(10)
+    for (const command of commands) {
+      expect("id" in command).toBe(false)
+      expect(typeof command.bind).toBe("string")
+      expect(typeof command.run).toBe("function")
+    }
+    expect(commands.map((command) => command.enabled?.())).toEqual(Array(10).fill(true))
+    for (const bind of ["escape", "tab", "shift+tab", "up", "down", "home", "end", "left", "right", "return"]) {
+      expect(commands.some((command) => typeof command.bind === "string" && command.bind.split(",").includes(bind))).toBe(true)
+    }
+
+    // Settings left/right cycle the selected value without switching pages.
+    view.mockInput.pressArrow("right")
+    await view.waitForFrame((frame) => /Show sidebar\s+off/.test(frame))
+    expect(nodeOf(view, "skills-sider.options")).toBeDefined()
+    expect(nodeOf(view, "manager-dialog.nav.settings")).toBeDefined()
+    expect(view.captureCharFrame()).toContain("Sidebar Display")
+    expect(host.rawLayers().find((layer) => layer.mode === "modal")!.commands).toBe(commands)
+    view.mockInput.pressArrow("left")
+    await view.waitForFrame((frame) => /Show sidebar\s+on/.test(frame))
+
+    // tab switches pages and keeps the same command array reference.
+    view.mockInput.pressKey("TAB")
+    await view.waitForFrame((frame) => frame.includes("Open native MCP management"))
+    expect(modalLayerOf(host)!.commands).toBe(commands)
+    view.mockInput.pressKey("TAB")
+    await view.waitForFrame((frame) => frame.includes("skills · proj "))
+    expect(modalLayerOf(host)!.commands).toBe(commands)
+
+    // busy disables every command, then restores them when the import failure settles.
+    await clickNode(view, "manager-skill.add")
+    await view.waitForFrame((frame) => frame.includes("Source directory (absolute path or ~/)"))
+    await view.flush()
+    view.mockInput.typeText("/tmp/t6b-no-such-skill-source")
+    await view.flush()
+    modalCommandOf(host, "return").run!()
+    expect(modalLayerOf(host)!.commands!.map((command) => command.enabled?.())).toEqual(Array(10).fill(false))
+    await waitUntil(view, () => modalCommandOf(host, "return").enabled?.() === true, 3000)
+    expect(nodeOf(view, "manager-skill.add-input")).toBeDefined()
+  })
+})
+
+test("add form protects path input from scope keys and left/right toggles scope only in the scope field", async () => {
+  const context = makeContext({ skills: () => [{ id: "one", name: "One", description: "One" }] })
+  await withSider(context, async (view, host) => {
+    await openSkillManagerPage(view, host)
+    await clickNode(view, "manager-skill.add")
+    await view.waitForFrame((frame) => frame.includes("Source directory (absolute path or ~/)"))
+    await view.flush()
+    const target = "/tmp/t6b-add_1.2/~home"
+    view.mockInput.typeText(target)
+    await view.flush()
+    expect(view.captureCharFrame()).toContain(target)
+    expect(nodeOf(view, "manager-skill.add-input")).toBeDefined()
+
+    modalCommandOf(host, "tab").run!()
+    await view.waitForFrame((frame) => frame.includes("Scope: Project (.opencode/skills)"))
+    expect(view.captureCharFrame()).toContain("Source directory (absolute path or ~/)")
+    expect(view.renderer.root.findDescendantById("manager-skill.add-input")).toBeUndefined()
+    view.mockInput.typeText("abc")
+    await view.flush()
+    expect(view.renderer.root.findDescendantById("manager-skill.add-input")).toBeUndefined()
+
+    modalCommandOf(host, "right").run!()
+    await view.waitForFrame((frame) => frame.includes("Scope: User (~/.config/opencode/skills)"))
+    modalCommandOf(host, "left").run!()
+    await view.waitForFrame((frame) => frame.includes("Scope: Project (.opencode/skills)"))
+
+    // tab only cycles add fields; it does not switch dialog pages.
+    modalCommandOf(host, "tab").run!()
+    await view.flush()
+    expect(view.captureCharFrame()).toContain("Source directory (absolute path or ~/)")
+    expect(view.renderer.root.findDescendantById("manager-skill.add-submit")).toBeDefined()
+    modalCommandOf(host, "shift+tab").run!()
+    await view.flush()
+    modalCommandOf(host, "shift+tab").run!()
+    await view.waitForFrame((frame) => frame.includes("Scope: Project (.opencode/skills)"))
+    await view.flush()
+    expect(nodeOf(view, "manager-skill.add-input")).toBeDefined()
+    const frame = view.captureCharFrame()
+    expect(frame).toContain(target)
+    expect(frame).not.toContain(target + "abc")
+    expect(frame).toContain("Source directory (absolute path or ~/)")
+  })
+})
+
+test("add path field disables modal left/right and lets the input edit at the cursor position", async () => {
+  const context = makeContext({ skills: () => [{ id: "one", name: "One", description: "One" }] })
+  await withSider(context, async (view, host) => {
+    await openSkillManagerPage(view, host)
+    await clickNode(view, "manager-skill.add")
+    await view.waitForFrame((frame) => frame.includes("Source directory (absolute path or ~/)"))
+    await view.flush()
+    expect(modalCommandOf(host, "left").enabled?.() === false).toBe(true)
+    expect(modalCommandOf(host, "right").enabled?.() === false).toBe(true)
+    expect(modalCommandOf(host, "tab").enabled?.() === true).toBe(true)
+
+    view.mockInput.typeText("abc/def")
+    await view.waitForFrame((frame) => frame.includes("abc/def"))
+    view.mockInput.pressArrow("left")
+    await view.flush()
+    view.mockInput.typeText("X")
+    await view.waitForFrame((frame) => frame.includes("abc/deXf"))
+    expect(view.captureCharFrame()).toContain("abc/deXf")
+    expect(view.captureCharFrame()).not.toContain("abc/def")
+
+    // Leaving and returning to the path field preserves the edited value.
+    modalCommandOf(host, "tab").run!()
+    await view.waitForFrame((frame) => frame.includes("Scope: Project (.opencode/skills)"))
+    expect(view.renderer.root.findDescendantById("manager-skill.add-input")).toBeUndefined()
+    expect(modalCommandOf(host, "left").enabled?.() === true).toBe(true)
+    modalCommandOf(host, "shift+tab").run!()
+    await view.waitForFrame((frame) => frame.includes("abc/deXf"))
+    expect(nodeOf(view, "manager-skill.add-input")).toBeDefined()
+    expect(modalCommandOf(host, "left").enabled?.() === false).toBe(true)
+    expect(modalCommandOf(host, "right").enabled?.() === false).toBe(true)
+  })
+})
+
+test("manager SKILL list keeps denied registered skills while detail reports model-visible: no", async () => {
+  const deny = [{ action: "skill", resource: "foo", effect: "deny" }]
+  const context = makeContext({
+    skills: () => [{ id: "foo", name: "foo", description: "Foo", content: "Foo body" }],
+    agents: () => [{ id: "build", permissions: deny }],
+    prefs: { activeTab: "skill", collapsed: false },
+  })
+  await withSider(context, async (view, host) => {
+    // Sidebar model-visible scope still hides the denied skill.
+    await view.waitForFrame((frame) => frame.includes("No model-visible skills"))
+    expect(view.captureCharFrame()).not.toContain("• foo")
+    await openSkillManagerPage(view, host)
+    await view.waitForFrame((frame) => frame.includes("skills · proj "))
+    expect(nodeOf(view, "manager-skill.foo")).toBeDefined()
+    expect(cell(view, "manager-skill.foo")).toContain("foo")
+    await clickNode(view, "manager-skill.foo")
+    await view.waitForFrame((frame) => frame.includes("name: foo") && frame.includes("model-visible: no"))
+    expect(view.captureCharFrame()).toContain("model-visible: no")
+    await clickNode(view, "manager-skill.detail.back")
+    await view.waitForFrame((frame) => frame.includes("skills · proj "))
+    expect(nodeOf(view, "manager-skill.foo")).toBeDefined()
+  })
+})
+
+test("sub-view state machine: nav resets add, missing detail returns with warning, and confirm-trash defaults to Cancel", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "skills-state-machine-"))
+  const workspace = realpathSync(directory)
+  const skillDir = join(workspace, ".opencode", "skills", "foo")
+  mkdirSync(skillDir, { recursive: true })
+  writeFileSync(join(skillDir, "SKILL.md"), "---\nname: foo\ndescription: Foo\n---\nbody\n")
+  let available: any[] = [
+    { id: "foo", name: "foo", description: "Foo", path: join(skillDir, "SKILL.md"), content: "" },
+    { id: "one", name: "One", description: "One", content: "" },
+  ]
+  const context = makeContext({
+    skills: () => available,
+    session: () => ({ agent: "build", location: { directory: workspace } }),
+  })
+  Object.assign(context, { location: { directory: workspace } })
+  try {
+    await withSider(context, async (view, host) => {
+      await openSkillManagerPage(view, host)
+      await view.waitForFrame((frame) => frame.includes("foo") && frame.includes("One"))
+
+      // Nav from the add form resets the sub-view back to the SKILL list.
+      await clickNode(view, "manager-skill.add")
+      await view.waitForFrame((frame) => frame.includes("Source directory (absolute path or ~/)"))
+      await clickNode(view, "manager-dialog.nav.mcp")
+      await view.waitForFrame((frame) => frame.includes("0 active · 0 errors · 0/0 servers"))
+      await clickNode(view, "manager-dialog.nav.skill")
+      await view.waitForFrame((frame) => frame.includes("skills · proj ") && frame.includes("+ Import skill from local directory…"))
+      expect(view.captureCharFrame()).not.toContain("Source directory")
+
+      // A detail target that disappears automatically returns to the list with a warning notice.
+      await clickNode(view, "manager-skill.one")
+      await view.waitForFrame((frame) => frame.includes("name: One") && frame.includes("Back"))
+      available = [available[0]]
+      context.data.location.skill.invalidate(context.location)
+      await context.data.location.skill.sync(context.location)
+      await view.waitForFrame((frame) => frame.includes("Skill is no longer registered; list refreshed"))
+      const footer = nodeOf(view, "manager-dialog.footer")
+      expect(cell(view, "manager-dialog.footer")).toBe("Skill is no longer registered; list refreshed")
+      expect(view.captureSpans().lines[footer.y].spans.find((span) => span.text.includes("Skill is no longer"))!.fg.equals(RGBA.fromHex("#ffaa00"))).toBe(true)
+      expect(nodeOf(view, "manager-skill.add")).toBeDefined()
+
+      // Confirm-trash defaults to Cancel: return backs out without touching the skill directory.
+      await clickNode(view, "manager-skill.foo")
+      await view.waitForFrame((frame) => frame.includes("name: foo") && frame.includes("Move to trash"))
+      await clickNode(view, "manager-skill.detail.trash")
+      await view.waitForFrame((frame) => frame.includes("Move to trash: foo") && frame.includes("Cancel"))
+      modalCommandOf(host, "return").run!()
+      await view.waitForFrame((frame) => frame.includes("skills · proj "))
+      expect(existsSync(join(skillDir, "SKILL.md"))).toBe(true)
+      expect(existsSync(join(workspace, ".opencode", ".skill-trash"))).toBe(false)
+    })
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test("busy import ignores escape and tab until the action settles while keeping the add sub-view", async () => {
+  const context = makeContext({ skills: () => [{ id: "one", name: "One", description: "One" }] })
+  await withSider(context, async (view, host) => {
+    await openSkillManagerPage(view, host)
+    await clickNode(view, "manager-skill.add")
+    await view.waitForFrame((frame) => frame.includes("Source directory (absolute path or ~/)"))
+    await view.flush()
+    view.mockInput.typeText("/tmp/t6b-busy-no-source-here")
+    await view.flush()
+    modalCommandOf(host, "return").run!()
+    // All of this runs before the async import settles.
+    modalCommandOf(host, "escape").run!()
+    modalCommandOf(host, "tab").run!()
+    expect(modalLayerOf(host)!.commands!.every((command) => command.enabled?.() === false)).toBe(true)
+    await view.flush()
+    expect(view.captureCharFrame()).toContain("Source directory (absolute path or ~/)")
+    await waitUntil(view, () => modalCommandOf(host, "return").enabled?.() === true, 3000)
+    await view.flush()
+    expect(view.captureCharFrame()).toContain("Source directory (absolute path or ~/)")
+    expect(nodeOf(view, "manager-skill.add-input")).toBeDefined()
+  })
+})
+
+function makeAliasedWorkspace(prefix: string) {
+  const realRoot = realpathSync(mkdtempSync(join(tmpdir(), prefix)))
+  const aliasRoot = join("/tmp", `${prefix}${Math.random().toString(36).slice(2, 10)}`)
+  symlinkSync(realRoot, aliasRoot, "dir")
+  const realWorkspace = join(realRoot, "ws")
+  const aliasWorkspace = join(aliasRoot, "ws")
+  return { realRoot, aliasRoot, realWorkspace, aliasWorkspace }
+}
+
+function cleanupAliasedWorkspace(paths: { realRoot: string; aliasRoot: string }) {
+  try { rmSync(paths.aliasRoot, { force: true }) } catch {}
+  rmSync(paths.realRoot, { recursive: true, force: true })
+}
+
+test("manager import under an aliased workspace reports success without a false warning", async () => {
+  const paths = makeAliasedWorkspace("skills-admin-a-")
+  const { realRoot, aliasWorkspace, realWorkspace } = paths
+  const sourceDir = join(aliasWorkspace, "..", "src", "foo")
+  mkdirSync(join(realRoot, "src", "foo"), { recursive: true })
+  writeFileSync(join(realRoot, "src", "foo", "SKILL.md"), "---\nname: foo\ndescription: Imported\n---\nbody\n")
+  writeFileSync(join(realRoot, "src", "foo", "note.txt"), "hello")
+  mkdirSync(join(realWorkspace, ".opencode", "skills"), { recursive: true })
+  let registry: any[] = []
+  let syncCalls = 0
+  const toasts: any[] = []
+  const successColor = RGBA.fromHex("#22c55e")
+  const warningColor = RGBA.fromHex("#ffaa00")
+  const context = makeContext({
+    skills: () => registry,
+    skillSync: async () => { syncCalls++ },
+    session: () => ({ agent: "build", location: { directory: aliasWorkspace } }),
+    toastShow: (options) => { toasts.push(options) },
+  })
+  Object.assign(context, { location: { directory: aliasWorkspace } })
+  context.theme.text.feedback.success.base = successColor
+  context.theme.text.feedback.warning.base = warningColor
+  try {
+    await withSider(context, async (view, host) => {
+      await openSkillManagerPage(view, host)
+      await view.waitForFrame((frame) => frame.includes("+ Import skill from local directory…"))
+      await clickNode(view, "manager-skill.add")
+      await view.waitForFrame((frame) => frame.includes("Source directory (absolute path or ~/)"))
+      await view.flush()
+      view.mockInput.typeText(sourceDir)
+      await view.flush()
+      expect(view.captureCharFrame()).toContain("src/foo")
+      registry = [{
+        id: "foo", name: "foo", description: "Imported",
+        path: join(aliasWorkspace, ".opencode", "skills", "foo", "SKILL.md"), content: "",
+      }]
+      await clickNode(view, "manager-skill.add-submit")
+      await waitUntil(view, () => toasts.some((toast) => toast.title === "Skills"), 3000)
+      await view.waitForFrame((frame) => frame.includes('Imported skill "foo"'))
+      expect(toasts.at(-1)).toMatchObject({ variant: "success", title: "Skills" })
+      expect(toasts.some((toast) => toast.variant === "warning")).toBe(false)
+      expect(cell(view, "manager-dialog.footer")).toMatch(/^Imported skill "foo" into/)
+      const footer = nodeOf(view, "manager-dialog.footer")
+      expect(view.captureSpans().lines[footer.y].spans.find((span) => span.text.includes("Imported skill"))!.fg.equals(successColor)).toBe(true)
+      expect(existsSync(join(realWorkspace, ".opencode", "skills", "foo", "SKILL.md"))).toBe(true)
+      expect(readFileSync(join(realWorkspace, ".opencode", "skills", "foo", "note.txt"), "utf8")).toBe("hello")
+      const staging = join(realWorkspace, ".opencode", ".skill-staging")
+      expect(!existsSync(staging) || readdirSync(staging).length === 0).toBe(true)
+      const syncAfter = syncCalls
+      await Bun.sleep(700)
+      await view.flush()
+      expect(syncCalls).toBe(syncAfter)
+      expect(toasts.some((toast) => toast.variant === "warning")).toBe(false)
+    })
+  } finally {
+    cleanupAliasedWorkspace(paths)
+  }
+})
+
+test("trash under an aliased workspace warns after the 600ms recheck while the registry keeps the alias entry", async () => {
+  const paths = makeAliasedWorkspace("skills-admin-b-")
+  const { realWorkspace, aliasWorkspace } = paths
+  const skillDir = join(realWorkspace, ".opencode", "skills", "foo")
+  mkdirSync(skillDir, { recursive: true })
+  writeFileSync(join(skillDir, "SKILL.md"), "---\nname: foo\ndescription: Imported\n---\nbody\n")
+  const registry = [{
+    id: "foo", name: "foo", description: "Imported",
+    path: join(aliasWorkspace, ".opencode", "skills", "foo", "SKILL.md"), content: "",
+  }]
+  let syncCalls = 0
+  const toasts: any[] = []
+  const successColor = RGBA.fromHex("#22c55e")
+  const warningColor = RGBA.fromHex("#ffaa00")
+  const context = makeContext({
+    skills: () => registry,
+    skillSync: async () => { syncCalls++ },
+    session: () => ({ agent: "build", location: { directory: aliasWorkspace } }),
+    toastShow: (options) => { toasts.push(options) },
+  })
+  Object.assign(context, { location: { directory: aliasWorkspace } })
+  context.theme.text.feedback.success.base = successColor
+  context.theme.text.feedback.warning.base = warningColor
+  try {
+    await withSider(context, async (view, host) => {
+      await openSkillManagerPage(view, host)
+      await view.waitForFrame((frame) => frame.includes("foo") && frame.includes("+ Import skill"))
+      await clickNode(view, "manager-skill.foo")
+      await view.waitForFrame((frame) => frame.includes("name: foo") && frame.includes("Move to trash"))
+      await clickNode(view, "manager-skill.detail.trash")
+      await view.waitForFrame((frame) => frame.includes("Move to trash: foo") && frame.includes("Cancel"))
+      const syncBefore = syncCalls
+      await clickNode(view, "manager-skill.trash.confirm")
+      await waitUntil(view, () => toasts.some((toast) => toast.variant === "warning"), 3000)
+      await view.waitForFrame((frame) => frame.includes("Files updated (foo)"))
+      const warning = toasts.find((toast) => toast.variant === "warning")!
+      expect(warning).toMatchObject({ title: "Skills", variant: "warning", duration: 7000 })
+      expect(warning.message).toMatch(/^Files updated \(foo\), but OpenCode's skill registry has not refreshed yet/)
+      expect(syncCalls - syncBefore).toBeGreaterThanOrEqual(2)
+      expect(existsSync(join(skillDir, "SKILL.md"))).toBe(false)
+      const trashRoot = join(realWorkspace, ".opencode", ".skill-trash")
+      expect(existsSync(trashRoot)).toBe(true)
+      const trashName = readdirSync(trashRoot).find((name) => name.endsWith("-foo"))
+      expect(trashName).toBeDefined()
+      expect(existsSync(join(trashRoot, trashName!, "SKILL.md"))).toBe(true)
+      expect(cell(view, "manager-dialog.footer")).toMatch(/^Files updated \(foo\)/)
+      const footer = nodeOf(view, "manager-dialog.footer")
+      expect(view.captureSpans().lines[footer.y].spans.find((span) => span.text.includes("Files updated"))!.fg.equals(warningColor)).toBe(true)
+      expect(nodeOf(view, "manager-skill.add")).toBeDefined()
+    })
+  } finally {
+    cleanupAliasedWorkspace(paths)
+  }
+})
+
+test("trash succeeds without a second 600ms recheck once the registry drops the removed alias entry", async () => {
+  const paths = makeAliasedWorkspace("skills-admin-c-")
+  const { realWorkspace, aliasWorkspace } = paths
+  const skillDir = join(realWorkspace, ".opencode", "skills", "foo")
+  mkdirSync(skillDir, { recursive: true })
+  writeFileSync(join(skillDir, "SKILL.md"), "---\nname: foo\ndescription: Imported\n---\nbody\n")
+  let registry: any[] = [{
+    id: "foo", name: "foo", description: "Imported",
+    path: join(aliasWorkspace, ".opencode", "skills", "foo", "SKILL.md"), content: "",
+  }]
+  let syncCalls = 0
+  const toasts: any[] = []
+  const successColor = RGBA.fromHex("#22c55e")
+  const warningColor = RGBA.fromHex("#ffaa00")
+  const context = makeContext({
+    skills: () => registry,
+    skillSync: async () => { syncCalls++ },
+    session: () => ({ agent: "build", location: { directory: aliasWorkspace } }),
+    toastShow: (options) => { toasts.push(options) },
+  })
+  Object.assign(context, { location: { directory: aliasWorkspace } })
+  context.theme.text.feedback.success.base = successColor
+  context.theme.text.feedback.warning.base = warningColor
+  try {
+    await withSider(context, async (view, host) => {
+      await openSkillManagerPage(view, host)
+      await view.waitForFrame((frame) => frame.includes("foo") && frame.includes("+ Import skill"))
+      await clickNode(view, "manager-skill.foo")
+      await view.waitForFrame((frame) => frame.includes("name: foo") && frame.includes("Move to trash"))
+      await clickNode(view, "manager-skill.detail.trash")
+      await view.waitForFrame((frame) => frame.includes("Move to trash: foo") && frame.includes("Cancel"))
+      const syncBefore = syncCalls
+      registry = []
+      await clickNode(view, "manager-skill.trash.confirm")
+      await waitUntil(view, () => toasts.some((toast) => toast.variant === "success"), 2000)
+      await view.waitForFrame((frame) => frame.includes('Moved skill "foo" to trash'))
+      const success = toasts.find((toast) => toast.variant === "success")!
+      expect(success).toMatchObject({ title: "Skills", variant: "success", duration: 5000 })
+      expect(syncCalls - syncBefore).toBe(1)
+      expect(toasts.some((toast) => toast.variant === "warning")).toBe(false)
+      const footer = nodeOf(view, "manager-dialog.footer")
+      expect(view.captureSpans().lines[footer.y].spans.find((span) => span.text.includes('Moved skill'))!.fg.equals(successColor)).toBe(true)
+      expect(existsSync(skillDir)).toBe(false)
+      await Bun.sleep(750)
+      await view.flush()
+      expect(toasts.some((toast) => toast.variant === "warning")).toBe(false)
+      expect(syncCalls - syncBefore).toBe(1)
+    })
+  } finally {
+    cleanupAliasedWorkspace(paths)
+  }
+})
+
+test("user scope import succeeds when any affected location registry reflects the new skill", async () => {
+  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "skills-admin-user-import-")))
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "skills-admin-home-")))
+  const other = realpathSync(mkdtempSync(join(tmpdir(), "skills-admin-default-")))
+  const sourceParent = realpathSync(mkdtempSync(join(tmpdir(), "skills-admin-src-")))
+  const sourceDir = join(sourceParent, "foo")
+  mkdirSync(sourceDir, { recursive: true })
+  writeFileSync(join(sourceDir, "SKILL.md"), "---\nname: foo\ndescription: Foo\n---\nbody\n")
+  const skillMdPath = join(home, ".config", "opencode", "skills", "foo", "SKILL.md")
+  const syncLocations: string[] = []
+  const toasts: any[] = []
+  const homeSpy = spyOn(os, "homedir").mockReturnValue(home)
+  const context = makeContext({
+    skills: (location) => {
+      if (location.directory === workspace && existsSync(skillMdPath)) {
+        return [{ id: "foo", name: "foo", description: "Foo", path: skillMdPath, content: "" }]
+      }
+      return []
+    },
+    skillSync: (location) => { syncLocations.push(location.directory) },
+    session: () => ({ agent: "build", location: { directory: workspace } }),
+    toastShow: (options) => { toasts.push(options) },
+  })
+  Object.assign(context, { location: { directory: workspace } })
+  context.data.location.default = () => ({ directory: other })
+  try {
+    await withSider(context, async (view, host) => {
+      await openSkillManagerPage(view, host)
+      await clickNode(view, "manager-skill.add")
+      await view.waitForFrame((frame) => frame.includes("Source directory (absolute path or ~/)"))
+      await view.flush()
+      view.mockInput.typeText(sourceDir)
+      await view.flush()
+      modalCommandOf(host, "tab").run!()
+      await view.waitForFrame((frame) => frame.includes("Scope: Project (.opencode/skills)"))
+      modalCommandOf(host, "right").run!()
+      await view.waitForFrame((frame) => frame.includes("Scope: User (~/.config/opencode/skills)"))
+      const syncBefore = syncLocations.length
+      await clickNode(view, "manager-skill.add-submit")
+      await waitUntil(view, () => toasts.some((toast) => toast.title === "Skills"), 400)
+      expect(toasts.some((toast) => toast.variant === "warning")).toBe(false)
+      expect(toasts.at(-1)).toMatchObject({ variant: "success", title: "Skills" })
+      await view.waitForFrame((frame) => frame.includes('Imported skill "foo"'))
+      expect(syncLocations.length - syncBefore).toBe(2)
+      expect(syncLocations.slice(syncBefore).toSorted()).toEqual([workspace, other].toSorted())
+      expect(existsSync(skillMdPath)).toBe(true)
+      expect(existsSync(join(workspace, ".opencode"))).toBe(false)
+      await Bun.sleep(750)
+      await view.flush()
+      expect(toasts.some((toast) => toast.variant === "warning")).toBe(false)
+      expect(syncLocations.length - syncBefore).toBe(2)
+    }, { width: 120, height: 28 })
+  } finally {
+    homeSpy.mockRestore()
+    for (const dir of [workspace, home, other, sourceParent]) rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("user scope trash still requires every affected location to drop the skill", async () => {
+  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "skills-admin-user-trash-")))
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "skills-admin-home-")))
+  const other = realpathSync(mkdtempSync(join(tmpdir(), "skills-admin-default-")))
+  const skillDir = join(home, ".config", "opencode", "skills", "foo")
+  mkdirSync(skillDir, { recursive: true })
+  const skillMdPath = join(skillDir, "SKILL.md")
+  writeFileSync(skillMdPath, "---\nname: foo\ndescription: Foo\n---\nbody\n")
+  const staleEntry = { id: "foo", name: "foo", description: "Foo", path: skillMdPath, content: "" }
+  const syncLocations: string[] = []
+  const toasts: any[] = []
+  const homeSpy = spyOn(os, "homedir").mockReturnValue(home)
+  const context = makeContext({
+    skills: (location) => {
+      if (location.directory === workspace) return existsSync(skillMdPath) ? [staleEntry] : []
+      if (location.directory === other) return [staleEntry] // stale registry never drops the removed entry
+      return []
+    },
+    skillSync: (location) => { syncLocations.push(location.directory) },
+    session: () => ({ agent: "build", location: { directory: workspace } }),
+    toastShow: (options) => { toasts.push(options) },
+  })
+  Object.assign(context, { location: { directory: workspace } })
+  context.data.location.default = () => ({ directory: other })
+  try {
+    await withSider(context, async (view, host) => {
+      await openSkillManagerPage(view, host)
+      await view.waitForFrame((frame) => frame.includes("foo") && frame.includes("+ Import skill"))
+      await clickNode(view, "manager-skill.foo")
+      await view.waitForFrame((frame) => frame.includes("name: foo") && frame.includes("Move to trash"))
+      await clickNode(view, "manager-skill.detail.trash")
+      await view.waitForFrame((frame) => frame.includes("Move to trash: foo") && frame.includes("Cancel"))
+      const syncBefore = syncLocations.length
+      await clickNode(view, "manager-skill.trash.confirm")
+      await waitUntil(view, () => toasts.some((toast) => toast.variant === "warning"), 3000)
+      const warning = toasts.find((toast) => toast.variant === "warning")!
+      expect(warning.message).toMatch(/^Files updated \(foo\), but OpenCode's skill registry has not refreshed yet/)
+      expect(syncLocations.length - syncBefore).toBe(4)
+      expect(existsSync(skillDir)).toBe(false)
+      expect(existsSync(join(workspace, ".opencode"))).toBe(false)
+    }, { width: 120, height: 28 })
+  } finally {
+    homeSpy.mockRestore()
+    for (const dir of [workspace, home, other]) rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("manager skill rows never invent ghosts for loaded IDs missing from the registry", async () => {
+  const context = makeContext({
+    skills: () => [],
+    messages: () => [{ type: "skill", skill: "ghost", name: "ghost" }],
+  })
+  await withSider(context, async (view, host) => {
+    await view.waitForFrame((frame) => normalizeDots(frame).includes("• ghost"))
+    await openSkillManagerPage(view, host)
+    await view.waitForFrame((frame) => frame.includes("skills · proj "))
+    expect(view.renderer.root.findDescendantById("manager-skill.ghost")).toBeUndefined()
+    expect(view.captureCharFrame()).not.toContain("ghost")
+    expect(nodeOf(view, "manager-skill.add")).toBeDefined()
+  })
+})
+
+test("palette tab commands expand a production-default collapsed sidebar and switch content", async () => {
+  const context = makeContext({
+    useProductionDefaults: true,
+    skills: () => [{ id: "one", name: "One", description: "One" }],
+  })
+  await withSider(context, async (view, host) => {
+    await view.waitForFrame((frame) => frame.includes("▶") && frame.includes("MCP  0"))
+    expect(view.captureCharFrame()).not.toContain("One")
+    context.keymap.dispatch("opencode-skills-mcp-tui.tab.skill")
+    await view.waitForFrame((frame) => frame.includes("▼") && frame.includes("• One"))
+    expect(view.captureCharFrame()).toContain("SKILL  1")
+    expect(view.captureCharFrame()).not.toContain("No MCP servers configured")
+    context.keymap.dispatch("opencode-skills-mcp-tui.tab.mcp")
+    await view.waitForFrame((frame) => frame.includes("▼") && frame.includes("No MCP servers configured"))
+    expect(view.captureCharFrame()).not.toContain("• One")
+  })
+})
+
+test("late legacy hydration migrates once and writes settingsVersion 2 with the listing token", async () => {
+  const writes: any[] = []
+  let capturedInitial: any
+  let hydrate!: () => void
+  const context = makeContext({
+    skills: () => [{ id: "one", name: "One", description: "One" }],
+    storage: {
+      store: (_key: string, options: { initial: object }) => {
+        capturedInitial = options.initial
+        const [state, setState] = createStore(structuredClone(options.initial) as any)
+        hydrate = () => setState(produce((draft: any) => {
+          delete draft.settingsVersion
+          Object.assign(draft, { switch: "on", scope: "registered", token: "off", state: "on", preview: "left-click", mention: "right-click" })
+        }))
+        return [state, async (mutation: (draft: any) => void) => {
+          const draft = JSON.parse(JSON.stringify(state)) as any
+          mutation(draft)
+          writes.push(structuredClone(draft))
+          setState(draft)
+        }]
+      },
+    },
+  })
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes("One"))
+    expect(capturedInitial.settingsVersion).toBe(CURRENT_SETTINGS_VERSION)
+    expect(capturedInitial.token).toBe("listing")
+    expect(writes).toEqual([])
+    hydrate()
+    await waitUntil(view, () => writes.length > 0, 2000)
+    expect(writes).toHaveLength(1)
+    expect(writes[0]).toMatchObject({ settingsVersion: CURRENT_SETTINGS_VERSION, token: "listing", scope: "registered" })
+    await view.waitForFrame((frame) => frame.includes("SKILL  1"))
+    expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
+    expect(view.captureCharFrame()).not.toContain("~")
+  }, { width: 60, height: 16 })
+})
+
+test("explicit v2 off token choice persists across restarts while the removed option stays out of the settings page", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "skills-token-v2-off-"))
+  writeFileSync(join(directory, "settings.json"), JSON.stringify({ ...defaultStoredSettings(), token: "off" }))
+  const terminal = () => makeContext({
+    skills: () => [{ id: "one", name: "One", description: "One" }],
+    storage: {
+      store: (key: string, options: { initial: object }) => {
+        const file = join(directory, `${key}.json`)
+        const load = () => existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : structuredClone(options.initial)
+        const [state, setState] = createStore(load())
+        return [state, async (update: (draft: object) => void) => {
+          await Promise.resolve()
+          const draft = load()
+          update(draft)
+          writeFileSync(file, JSON.stringify(draft))
+          setState(draft)
+        }]
+      },
+    },
+  })
+  try {
+    let saved: any
+    await withSider(terminal(), async (view, host) => {
+      await view.waitForFrame((frame) => frame.includes("One"))
+      expect(view.renderer.root.findDescendantById("skills-panel.one.tokens")).toBeUndefined()
+      await host.change("scope")
+      saved = JSON.parse(readFileSync(join(directory, "settings.json"), "utf8"))
+      expect(saved).toMatchObject({ token: "off", scope: "registered", settingsVersion: CURRENT_SETTINGS_VERSION })
+    })
+    await withSider(terminal(), async (view, host) => {
+      await view.waitForFrame((frame) => frame.includes("One"))
+      expect(view.renderer.root.findDescendantById("skills-panel.one.tokens")).toBeUndefined()
+      expect(view.renderer.root.findDescendantById("skills-panel.meta")).toBeUndefined()
+      host.open()
+      await view.waitForFrame((frame) => frame.includes("Show sidebar"))
+      expect(view.captureCharFrame()).not.toContain("Token estimation")
+      expect(view.captureCharFrame()).not.toContain("Header counts")
+      expect(view.renderer.root.findDescendantById("skills-sider.token")).toBeUndefined()
+      expect(view.renderer.root.findDescendantById("skills-sider.state")).toBeUndefined()
+      expect(JSON.parse(readFileSync(join(directory, "settings.json"), "utf8"))).toEqual(saved)
+    })
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test("fresh default settings instances stay isolated across plugin setups", async () => {
+  const initialRefs: any[] = []
+  const stores: any[] = []
+  const make = () => makeContext({
+    skills: () => [{ id: "one", name: "One", description: "One" }],
+    storage: {
+      store: (_key: string, options: { initial: object }) => {
+        initialRefs.push(options.initial)
+        const [state, setState] = createStore(structuredClone(options.initial) as any)
+        stores.push({ state, setState })
+        return [state, async (mutation: (draft: any) => void) => { setState(produce(mutation)) }]
+      },
+    },
+  })
+  const cleanupA = plugin.setup!(make()) as () => void
+  const cleanupB = plugin.setup!(make()) as () => void
+  try {
+    expect(initialRefs[0]).not.toBe(initialRefs[1])
+    expect(initialRefs[0]).toEqual(initialRefs[1])
+    expect(initialRefs[0]).toMatchObject({ settingsVersion: CURRENT_SETTINGS_VERSION, token: "listing" })
+    stores[0].setState("token", "off")
+    expect(stores[1].state.token).toBe("listing")
+    expect(initialRefs[1].token).toBe("listing")
+    const first = defaultStoredSettings()
+    const second = defaultStoredSettings()
+    expect(first).not.toBe(second)
+    first.token = "off"
+    expect(second.token).toBe("listing")
+    expect(defaultStoredSettings().token).toBe("listing")
+  } finally {
+    cleanupA()
+    cleanupB()
+  }
+})
+
+test("cleanup disposes migration and linkage effects so later store changes write nothing", async () => {
+  const [settingsState, setSettingsState] = createStore(defaultStoredSettings() as any)
+  const [memoryState, setMemoryState] = createStore({
+    collapsed: false, activeTab: "skill", switch: "on", scope: "model",
+    preview: "left-click", mention: "right-click", token: "listing", state: "on",
+  })
+  let settingsWrites = 0
+  let memoryWrites = 0
+  const context = makeContext({
+    skills: () => [{ id: "one", name: "One", description: "One" }],
+    storage: {
+      store: () => [settingsState, async (mutation: (draft: any) => void) => {
+        settingsWrites++
+        setSettingsState(produce(mutation))
+      }],
+      memory: () => [memoryState, (mutation: (draft: any) => void) => {
+        memoryWrites++
+        setMemoryState(produce(mutation))
+      }],
+    },
+  })
+  let cleaned = false
+  const cleanup = plugin.setup!(context) as () => void
+  const runCleanup = () => { if (!cleaned) { cleaned = true; cleanup() } }
+  try {
+    await Bun.sleep(0)
+    expect(settingsWrites).toBe(0)
+    expect(memoryWrites).toBe(0)
+    runCleanup()
+    settingsWrites = 0
+    memoryWrites = 0
+    setSettingsState(produce((draft: any) => {
+      delete draft.settingsVersion
+      draft.token = "off"
+      draft.switch = "off"
+    }))
+    setMemoryState(produce((draft: any) => { draft.activeTab = "skill" }))
+    await Bun.sleep(25)
+    expect(settingsWrites).toBe(0)
+    expect(memoryWrites).toBe(0)
+  } finally {
+    runCleanup()
+  }
+})
+
+test("header renders divider and refresh before gear; hover and click refresh invoke MCP/skill refresh", async () => {
+  const mcpInvalidates: any[] = []
+  const mcpSyncs: any[] = []
+  const muted = RGBA.fromHex("#8b949e")
+  const textBase = RGBA.fromHex("#e6edf3")
+  const context = makeContext({
+    skills: () => [{ id: "one", name: "One", description: "One" }],
+    mcpServers: () => [{ name: "srv", status: { status: "connected" } }],
+    prefs: { activeTab: "mcp", collapsed: false },
+    mcpServerInvalidate: (location) => mcpInvalidates.push(location),
+    mcpServerSync: async (location) => { mcpSyncs.push(location) },
+  })
+  Object.assign(context.theme.text, { muted, base: textBase })
+  const invSpy = spyOn(context.data.location.skill, "invalidate")
+  const syncSpy = spyOn(context.data.location.skill, "sync")
+  const agentSyncSpy = spyOn(context.data.location.agent, "sync")
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes("MCP  1") && frame.includes("srv"))
+    const header = nodeOf(view, "mcp-skill-bar.header")
+    const layout = computeHeaderLayout({ width: header.width, switchOn: true, mcpCount: 1, skillCount: 1 })
+    expect(layout.dividerWidth).toBe(1)
+    expect(layout.refreshWidth).toBe(2)
+    const divider = nodeOf(view, "mcp-skill-bar.divider")
+    const refresh = nodeOf(view, "mcp-skill-bar.refresh")
+    const manage = nodeOf(view, "mcp-skill-bar.manage")
+    expect(divider.width).toBe(1)
+    expect(refresh.width).toBe(2)
+    expect(cell(view, "mcp-skill-bar.divider")).toBe("│")
+    expect(cell(view, "mcp-skill-bar.refresh")).toBe("↻")
+    expect(divider.x + divider.width).toBe(refresh.x)
+    expect(refresh.x + refresh.width).toBe(manage.x)
+    expect(manage.x + manage.width).toBe(header.x + header.width)
+
+    const refreshFg = () => (refresh.getChildren()[0] as any).fg
+    await view.mockMouse.moveTo(refresh.x + 1, refresh.y)
+    await view.flush()
+    expect(refresh.backgroundColor.equals(context.theme.background.raised.base)).toBe(true)
+    expect(refreshFg().equals(textBase)).toBe(true)
+    await view.mockMouse.moveTo(divider.x, divider.y)
+    await view.flush()
+    expect(refresh.backgroundColor?.equals(context.theme.background.raised.base) ?? false).toBe(false)
+    expect(refreshFg().equals(muted)).toBe(true)
+
+    invSpy.mockClear()
+    syncSpy.mockClear()
+    agentSyncSpy.mockClear()
+    mcpInvalidates.length = 0
+    mcpSyncs.length = 0
+    await clickNode(view, "mcp-skill-bar.refresh")
+    await waitUntil(view, () =>
+      invSpy.mock.calls.length === 1 && mcpInvalidates.length === 1 && mcpSyncs.length === 1
+      && syncSpy.mock.calls.length >= 1 && agentSyncSpy.mock.calls.length >= 1)
+    expect(invSpy.mock.calls[0][0]).toEqual(context.location)
+    expect(mcpInvalidates[0]).toEqual(context.location)
+    expect(mcpSyncs[0]).toEqual(context.location)
+    expect(syncSpy.mock.calls.some(([location]) => JSON.stringify(location) === JSON.stringify(context.location))).toBe(true)
+    expect(agentSyncSpy.mock.calls.some(([location]) => JSON.stringify(location) === JSON.stringify(context.location))).toBe(true)
+    expect(cell(view, "mcp-skill-bar.toggle")).toBe("▼")
+    expect(view.captureCharFrame()).toContain("srv")
+    // Divider has no click behavior.
+    await clickNode(view, "mcp-skill-bar.divider")
+    expect(cell(view, "mcp-skill-bar.toggle")).toBe("▼")
+    expect(view.captureCharFrame()).toContain("srv")
+  }, { width: 60, height: 16 })
+})
+
+test("refresh ignores reentry while running, styles the button muted and reports failures with an error toast", async () => {
+  const pending = Promise.withResolvers<void>()
+  const invalidates: any[] = []
+  const toasts: any[] = []
+  let shouldFail = false
+  const muted = RGBA.fromHex("#8b949e")
+  const textBase = RGBA.fromHex("#e6edf3")
+  const context = makeContext({
+    skills: () => [{ id: "one", name: "One", description: "One" }],
+    mcpServers: () => [{ name: "srv", status: { status: "connected" } }],
+    prefs: { activeTab: "mcp", collapsed: false },
+    mcpServerInvalidate: (location) => invalidates.push(location),
+    mcpServerSync: async () => {
+      await pending.promise
+      if (shouldFail) throw new Error("mcp boom")
+    },
+    toastShow: (toast) => toasts.push(toast),
+  })
+  Object.assign(context.theme.text, { muted, base: textBase })
+  const skillInv = spyOn(context.data.location.skill, "invalidate")
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes("MCP  1") && frame.includes("srv"))
+    await Bun.sleep(0)
+    skillInv.mockClear()
+    invalidates.length = 0
+    toasts.length = 0
+    const refresh = nodeOf(view, "mcp-skill-bar.refresh")
+    const refreshFg = () => (refresh.getChildren()[0] as any).fg
+
+    await clickNode(view, "mcp-skill-bar.refresh")
+    await waitUntil(view, () => invalidates.length === 1 && skillInv.mock.calls.length === 1)
+    // Clicks while refreshing are ignored by the TUI guard.
+    await clickNode(view, "mcp-skill-bar.refresh")
+    await clickNode(view, "mcp-skill-bar.refresh")
+    expect(invalidates.length).toBe(1)
+    expect(skillInv.mock.calls.length).toBe(1)
+    expect(toasts.length).toBe(0)
+    await view.mockMouse.moveTo(refresh.x + 1, refresh.y)
+    await view.flush()
+    expect(refreshFg().equals(muted)).toBe(true)
+
+    pending.resolve()
+    await waitUntil(view, () => refreshFg().equals(textBase))
+    expect(cell(view, "mcp-skill-bar.toggle")).toBe("▼")
+    expect(view.captureCharFrame()).toContain("srv")
+
+    shouldFail = true
+    await clickNode(view, "mcp-skill-bar.refresh")
+    await waitUntil(view, () => toasts.length === 1)
+    expect(toasts[0]).toMatchObject({ variant: "error", title: "MCP & Skills" })
+    expect(toasts[0].message).toContain("Failed to refresh MCP and skills: mcp boom")
+    await waitUntil(view, () => refreshFg().equals(textBase))
+    expect(cell(view, "mcp-skill-bar.toggle")).toBe("▼")
+  }, { width: 60, height: 16 })
+})
+
+test("refresh button cycles the braille spinner while refreshing for the minimum duration and then restores ↻", async () => {
+  const pending = Promise.withResolvers<void>()
+  const context = makeContext({
+    skills: () => [{ id: "one", name: "One", description: "One" }],
+    mcpServers: () => [{ name: "srv", status: { status: "connected" } }],
+    prefs: { activeTab: "mcp", collapsed: false },
+    mcpServerSync: async () => { await pending.promise },
+  })
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes("MCP  1") && frame.includes("srv"))
+    const isSpinnerFrame = (text: string) => (SPINNER_FRAMES as readonly string[]).includes(text)
+    expect(cell(view, "mcp-skill-bar.refresh")).toBe("↻")
+    const started = Date.now()
+    await clickNode(view, "mcp-skill-bar.refresh")
+    await waitUntil(view, () => isSpinnerFrame(cell(view, "mcp-skill-bar.refresh")))
+
+    pending.resolve()
+    const seen = new Set<string>([cell(view, "mcp-skill-bar.refresh")])
+    for (let index = 0; index < 2; index++) {
+      await Bun.sleep(SPINNER_INTERVAL_MS)
+      await view.flush()
+      const glyph = cell(view, "mcp-skill-bar.refresh")
+      expect(isSpinnerFrame(glyph)).toBe(true)
+      seen.add(glyph)
+    }
+    expect(seen.size).toBeGreaterThanOrEqual(2)
+    // Minimum visible spin keeps the spinner on screen even after sync settled.
+    expect(Date.now() - started).toBeLessThan(400)
+
+    await waitUntil(view, () => cell(view, "mcp-skill-bar.refresh") === "↻", 3000)
+    expect(Date.now() - started).toBeGreaterThanOrEqual(380)
+    expect(cell(view, "mcp-skill-bar.refresh")).toBe("↻")
+  }, { width: 60, height: 16 })
+})
+
+test("manager dialog has four pages and tab cycles MCP, SKILL, Filter and Settings with Show sidebar on and off", async () => {
+  const context = makeContext({ skills: () => [{ id: "one", name: "One", description: "One" }] })
+  await withSider(context, async (view, host) => {
+    host.open()
+    await view.waitForFrame((frame) => frame.includes("Show sidebar") && frame.includes("Display scope"))
+    for (const page of ["mcp", "skill", "filter", "settings"]) {
+      expect(nodeOf(view, `manager-dialog.nav.${page}`)).toBeDefined()
+    }
+    expect(view.captureCharFrame()).toContain("Filter")
+    view.mockInput.pressKey("TAB")
+    await view.waitForFrame((frame) => frame.includes("0 active · 0 errors · 0/0 servers"))
+    view.mockInput.pressKey("TAB")
+    await view.waitForFrame((frame) => frame.includes("skills · proj "))
+    view.mockInput.pressKey("TAB")
+    await view.waitForFrame((frame) => frame.includes("MCP status") && frame.includes("Clear filters"))
+    view.mockInput.pressKey("TAB")
+    await view.waitForFrame((frame) => frame.includes("Show sidebar") && frame.includes("Display scope"))
+    modalCommandOf(host, "shift+tab").run!()
+    await view.waitForFrame((frame) => frame.includes("MCP status") && frame.includes("MCP name"))
+  })
+
+  const offContext = makeContext({
+    skills: () => [{ id: "one", name: "One", description: "One" }],
+    settings: { switch: "off" },
+  })
+  await withSider(offContext, async (view, host) => {
+    await view.waitForFrame((frame) => frame.includes("MCP  0") && frame.includes("No MCP servers configured"))
+    host.open()
+    await view.waitForFrame((frame) => frame.includes("Show sidebar") && frame.includes("Display scope"))
+    expect(nodeOf(view, "manager-dialog.nav.filter")).toBeDefined()
+    await clickNode(view, "manager-dialog.nav.filter")
+    await view.waitForFrame((frame) => frame.includes("MCP status") && frame.includes("SKILL name"))
+    await clickNode(view, "manager-dialog.nav.skill")
+    await view.waitForFrame((frame) => frame.includes("skills · proj "))
+    await clickNode(view, "manager-dialog.nav.mcp")
+    await view.waitForFrame((frame) => frame.includes("0 active · 0 errors · 0/0 servers"))
+    await clickNode(view, "manager-dialog.nav.settings")
+    await view.waitForFrame((frame) => frame.includes("Show sidebar") && frame.includes("Visible skills"))
+  })
+})
+
+test("Filter page cycles enums, edits text with enter/escape, commits on other row, clears and remembers filters", async () => {
+  const context = makeContext({
+    skills: () => [{ id: "one", name: "One", description: "One" }],
+    mcpServers: () => [
+      { name: "Alpha", status: { status: "connected" } },
+      { name: "beta", status: { status: "failed", error: "boom" } },
+    ],
+  })
+  await withSider(context, async (view, host) => {
+    await openFilterManagerPage(view, host)
+    const frame = () => view.captureCharFrame()
+    expect(frame()).toMatch(/MCP status\s+All/)
+    expect(frame()).toMatch(/MCP name\s+\(all\)/)
+    expect(frame()).toMatch(/SKILL source\s+All/)
+    expect(frame()).toMatch(/SKILL name\s+\(all\)/)
+    expect(frame()).toContain("tab next page · ↑/↓ select · ←/→ / enter change · esc close")
+
+    view.mockInput.pressKey("HOME")
+    for (const status of ["Connected", "Pending", "Failed", "Disabled", "Needs auth", "All"]) {
+      view.mockInput.pressArrow("right")
+      await view.waitForFrame((current) => new RegExp(`MCP status\\s+${status}`).test(current))
+    }
+    view.mockInput.pressEnter()
+    await view.waitForFrame((current) => /MCP status\s+Connected/.test(current))
+    view.mockInput.pressArrow("left")
+    await view.waitForFrame((current) => /MCP status\s+All/.test(current))
+
+    view.mockInput.pressArrow("down")
+    view.mockInput.pressArrow("down")
+    await view.flush()
+    view.mockInput.pressArrow("right")
+    await view.waitForFrame((current) => /SKILL source\s+proj/.test(current))
+    view.mockInput.pressEnter()
+    await view.waitForFrame((current) => /SKILL source\s+user/.test(current))
+    view.mockInput.pressArrow("left")
+    await view.waitForFrame((current) => /SKILL source\s+proj/.test(current))
+
+    view.mockInput.pressArrow("up")
+    await view.flush()
+    view.mockInput.pressEnter()
+    await view.waitForFrame((current) => current.includes("type to filter · enter done · esc cancel"))
+    expect(nodeOf(view, "manager-filter.input")).toBeDefined()
+    for (const bind of ["tab", "shift+tab", "up", "down", "home", "end", "left", "right"]) {
+      expect(modalCommandOf(host, bind).enabled?.()).toBe(false)
+    }
+    expect(modalCommandOf(host, "escape").enabled?.()).toBe(true)
+    expect(modalCommandOf(host, "return").enabled?.()).toBe(true)
+    view.mockInput.typeText("zz")
+    await view.waitForFrame((current) => current.includes("zz"))
+    view.mockInput.pressArrow("left")
+    view.mockInput.pressArrow("right")
+    await view.flush()
+    expect(frame()).toContain("type to filter · enter done · esc cancel")
+    expect(frame()).not.toContain("Show sidebar")
+
+    await host.escape()
+    await view.waitForFrame((current) => /MCP name\s+\(all\)/.test(current) && current.includes("tab next page"))
+    // Enter opens editing; Enter commits the text and exits editing.
+    view.mockInput.pressEnter()
+    await view.waitForFrame((current) => current.includes("type to filter · enter done · esc cancel"))
+    view.mockInput.typeText("Alpha")
+    await view.waitForFrame((current) => /MCP name\s+Alpha/.test(current))
+    view.mockInput.pressEnter()
+    await view.waitForFrame((current) => /MCP name\s+Alpha/.test(current) && current.includes("tab next page"))
+    expect(view.renderer.root.findDescendantById("manager-filter.input")).toBeUndefined()
+
+    // Clicking another row commits the current text first, then performs the row action.
+    view.mockInput.pressEnter()
+    await view.waitForFrame((current) => current.includes("type to filter · enter done · esc cancel"))
+    view.mockInput.typeText("2")
+    await view.waitForFrame((current) => /MCP name\s+Alpha2/.test(current))
+    await clickNode(view, "manager-filter.skillSource")
+    await view.waitForFrame((current) => /MCP name\s+Alpha2/.test(current) && /SKILL source\s+user/.test(current))
+    expect(view.renderer.root.findDescendantById("manager-filter.input")).toBeUndefined()
+
+    // Close and reopen: terminal memory keeps the filters.
+    await host.escape()
+    await waitUntil(view, () => view.renderer.root.findDescendantById("manager-dialog.nav") === undefined)
+    host.open()
+    await view.waitForFrame((current) => current.includes("Show sidebar") && current.includes("Display scope"))
+    await clickNode(view, "manager-dialog.nav.filter")
+    await view.waitForFrame((current) => /MCP name\s+Alpha2/.test(current) && /SKILL source\s+user/.test(current))
+
+    await clickNode(view, "manager-filter.clear")
+    await view.waitForFrame((current) => /MCP name\s+\(all\)/.test(current) && /SKILL source\s+All/.test(current) && current.includes("Filters cleared"))
+    expect(cell(view, "manager-dialog.footer")).toBe("Filters cleared")
+  })
+})
+
+test("filters apply immediately to MCP and SKILL manager lists without changing the sidebar", async () => {
+  const skills = [
+    { id: "proj-one", name: "Project Alpha", description: "Project", path: join(process.cwd(), ".opencode", "skills", "proj-one", "SKILL.md"), content: "" },
+    { id: "user-one", name: "User Beta", description: "User", path: join(os.homedir(), ".config", "opencode", "skills", "user-one", "SKILL.md"), content: "" },
+  ]
+  const servers = [
+    { name: "Alpha", status: { status: "connected" } },
+    { name: "beta", status: { status: "failed", error: "boom" } },
+  ]
+  const context = makeContext({ skills: () => skills, mcpServers: () => servers, prefs: { activeTab: "mcp", collapsed: false } })
+  await withSider(context, async (view, host) => {
+    await view.waitForFrame((current) => current.includes("MCP  2") && current.includes("beta"))
+    await openFilterManagerPage(view, host)
+    // MCP status All -> Connected -> Pending -> Failed
+    for (const status of ["Connected", "Pending", "Failed"]) {
+      view.mockInput.pressArrow("right")
+      await view.waitForFrame((current) => new RegExp(`MCP status\\s+${status}`).test(current))
+    }
+    // SKILL source row (0 -> 2) All -> proj
+    view.mockInput.pressArrow("down")
+    view.mockInput.pressArrow("down")
+    await view.flush()
+    view.mockInput.pressArrow("right")
+    await view.waitForFrame((current) => /SKILL source\s+proj/.test(current))
+    await clickNode(view, "manager-dialog.nav.mcp")
+    await view.waitForFrame((current) => current.includes("1 active · 1 errors · 1/2 servers"))
+    expect(nodeOf(view, "manager-mcp.beta")).toBeDefined()
+    expect(view.renderer.root.findDescendantById("manager-mcp.Alpha")).toBeUndefined()
+    expect(nodeOf(view, "manager-mcp.native")).toBeDefined()
+    await clickNode(view, "manager-dialog.nav.skill")
+    await view.waitForFrame((current) => current.includes("skills · proj "))
+    expect(nodeOf(view, "manager-skill.proj-one")).toBeDefined()
+    expect(view.renderer.root.findDescendantById("manager-skill.user-one")).toBeUndefined()
+    // Sidebar list/header counts are unaffected by manager filters.
+    await host.escape()
+    await waitUntil(view, () => view.renderer.root.findDescendantById("manager-dialog.nav") === undefined)
+    expect(cell(view, "mcp-skill-bar.tab-skill.count")).toBe("2")
+    expect(view.renderer.root.findDescendantById("mcp-skill-bar.tab-mcp")).toBeDefined()
+  })
+})
+
+const filterMcpServers = [
+  { name: "Alpha", status: { status: "connected" } },
+  { name: "beta", status: { status: "failed", error: "boom" } },
+  { name: "Gamma", status: { status: "disabled" } },
+  { name: "delta", status: { status: "pending" } },
+  { name: "Epsilon", status: { status: "needs_auth", error: "login" } },
+]
+
+test.each([
+  ["all", ["Alpha", "beta", "Gamma", "delta", "Epsilon"]],
+  ["connected", ["Alpha"]],
+  ["pending", ["delta"]],
+  ["failed", ["beta"]],
+  ["disabled", ["Gamma"]],
+  ["needs_auth", ["Epsilon"]],
+] as const)("manager MCP list filters by status %s with filtered/total meta and native row", async (mcpStatus, expected) => {
+  const context = makeContext({
+    mcpServers: () => filterMcpServers,
+    prefs: {
+      filters: { ...DEFAULT_MANAGER_FILTERS, mcpStatus },
+    },
+  })
+  await withSider(context, async (view, host) => {
+    host.open()
+    await view.waitForFrame((frame) => frame.includes("Show sidebar"))
+    await clickNode(view, "manager-dialog.nav.mcp")
+    await view.waitForFrame((frame) => frame.includes(`1 active · 2 errors · ${expected.length}/5 servers`))
+    for (const server of filterMcpServers) {
+      const node = view.renderer.root.findDescendantById(`manager-mcp.${server.name}`)
+      expect(node !== undefined).toBe(expected.includes(server.name))
+    }
+    expect(nodeOf(view, "manager-mcp.native")).toBeDefined()
+  })
+})
+
+test.each([
+  ["ALP", ["Alpha"]],
+  ["bet", ["beta"]],
+  ["zzz", []],
+] as const)("manager MCP list filters by case-insensitive name substring %s and keeps the native row", async (mcpName, expected) => {
+  const context = makeContext({
+    mcpServers: () => filterMcpServers,
+    prefs: { filters: { ...DEFAULT_MANAGER_FILTERS, mcpName } },
+  })
+  await withSider(context, async (view, host) => {
+    host.open()
+    await view.waitForFrame((frame) => frame.includes("Show sidebar"))
+    await clickNode(view, "manager-dialog.nav.mcp")
+    await view.waitForFrame((frame) => frame.includes(`1 active · 2 errors · ${expected.length}/5 servers`))
+    for (const server of filterMcpServers) {
+      expect(view.renderer.root.findDescendantById(`manager-mcp.${server.name}`) !== undefined).toBe(expected.includes(server.name))
+    }
+    expect(nodeOf(view, "manager-mcp.native")).toBeDefined()
+    if (expected.length === 0) {
+      await view.waitForFrame((frame) => frame.includes("No MCP servers match current filters"))
+      // End/Enter on an empty filtered list activates the native row without going out of bounds.
+      view.mockInput.pressKey("END")
+      view.mockInput.pressEnter()
+      await waitUntil(view, () => host.dispatches.includes("mcp.list"))
+    }
+  })
+})
+
+const filterSkills = [
+  { id: "proj-one", name: "Project Alpha", description: "Project", path: join(process.cwd(), ".opencode", "skills", "proj-one", "SKILL.md"), content: "" },
+  { id: "user-one", name: "User Beta", description: "User", path: join(os.homedir(), ".config", "opencode", "skills", "user-one", "SKILL.md"), content: "" },
+  { id: "plug-one", name: "Plugin Gamma", description: "Plugin", path: "/tmp/node_modules/some-plugin/skills/plug-one/SKILL.md", content: "" },
+  { id: "core-one", name: "Core Delta", description: "Core", path: "/builtin/core-one.md", content: "" },
+  { id: "ext-one", name: "External Epsilon", description: "External", path: "/srv/external/ext-one/SKILL.md", content: "" },
+]
+
+test.each([
+  ["all", ["proj-one", "user-one", "plug-one", "core-one", "ext-one"]],
+  ["proj", ["proj-one"]],
+  ["user", ["user-one"]],
+  ["plug", ["plug-one"]],
+  ["core", ["core-one"]],
+  ["ext", ["ext-one"]],
+] as const)("manager SKILL list filters by source %s and keeps the import row", async (skillSource, expected) => {
+  const context = makeContext({
+    skills: () => filterSkills,
+    prefs: { filters: { ...DEFAULT_MANAGER_FILTERS, skillSource } },
+  })
+  await withSider(context, async (view, host) => {
+    host.open()
+    await view.waitForFrame((frame) => frame.includes("Show sidebar"))
+    await clickNode(view, "manager-dialog.nav.skill")
+    await view.waitForFrame((frame) => frame.includes("skills · proj "))
+    for (const skill of filterSkills) {
+      expect(view.renderer.root.findDescendantById(`manager-skill.${skill.id}`) !== undefined).toBe(expected.includes(skill.id))
+    }
+    expect(nodeOf(view, "manager-skill.add")).toBeDefined()
+  })
+})
+
+test.each([
+  ["project alpha", ["proj-one"]],
+  ["USER-ONE", ["user-one"]],
+  ["ext", ["ext-one"]],
+  ["zzz", []],
+] as const)("manager SKILL list filters by case-insensitive name/id substring %s, keeps add row and clamps index", async (skillName, expected) => {
+  const context = makeContext({
+    skills: () => filterSkills,
+    prefs: { filters: { ...DEFAULT_MANAGER_FILTERS, skillName } },
+  })
+  await withSider(context, async (view, host) => {
+    host.open()
+    await view.waitForFrame((frame) => frame.includes("Show sidebar"))
+    await clickNode(view, "manager-dialog.nav.skill")
+    await view.waitForFrame((frame) => frame.includes("skills · proj "))
+    for (const skill of filterSkills) {
+      expect(view.renderer.root.findDescendantById(`manager-skill.${skill.id}`) !== undefined).toBe(expected.includes(skill.id))
+    }
+    expect(nodeOf(view, "manager-skill.add")).toBeDefined()
+    if (expected.length === 0) {
+      await view.waitForFrame((frame) => frame.includes("No skills match current filters"))
+      view.mockInput.pressKey("END")
+      view.mockInput.pressEnter()
+      await view.waitForFrame((frame) => frame.includes("Source directory (absolute path or ~/)"))
+      await host.escape()
+      await view.waitForFrame((frame) => frame.includes("skills · proj "))
+    }
+  })
+})
+
+test("filtered SKILL list still opens detail and confirm-trash from the full skill set", async () => {
+  const context = makeContext({
+    skills: () => filterSkills,
+    prefs: { filters: { ...DEFAULT_MANAGER_FILTERS, skillSource: "proj" } },
+  })
+  await withSider(context, async (view, host) => {
+    host.open()
+    await view.waitForFrame((frame) => frame.includes("Show sidebar"))
+    await clickNode(view, "manager-dialog.nav.skill")
+    await view.waitForFrame((frame) => frame.includes("skills · proj "))
+    expect(nodeOf(view, "manager-skill.proj-one")).toBeDefined()
+    expect(view.renderer.root.findDescendantById("manager-skill.user-one")).toBeUndefined()
+    await clickNode(view, "manager-skill.proj-one")
+    await view.waitForFrame((frame) => frame.includes("name: Project Alpha") && frame.includes("Move to trash"))
+    await clickNode(view, "manager-skill.detail.trash")
+    await view.waitForFrame((frame) => frame.includes("Move to trash: Project Alpha") && frame.includes("Cancel"))
+    await clickNode(view, "manager-skill.trash.cancel")
+    await view.waitForFrame((frame) => frame.includes("skills · proj "))
+    expect(nodeOf(view, "manager-skill.proj-one")).toBeDefined()
+    expect(nodeOf(view, "manager-skill.add")).toBeDefined()
+  })
+})
+
+test("Settings page shows the plugin version row while other manager pages hide it and settings navigation stays 5 rows", async () => {
+  const context = makeContext({ skills: () => [{ id: "one", name: "One", description: "One" }] })
+  await withSider(context, async (view, host) => {
+    host.open()
+    await view.waitForFrame((frame) => frame.includes("Show sidebar") && frame.includes("Display scope"))
+    const version = nodeOf(view, "manager-dialog.version")
+    expect(cell(view, "manager-dialog.version")).toBe("v1.1.0")
+    expect(version.height).toBe(1)
+    expect(version.y).toBeLessThan(nodeOf(view, "manager-dialog.footer").y)
+    const versionSpan = view.captureSpans().lines[version.y].spans.find((span) => span.text.includes("v1.1.0"))!
+    expect(versionSpan.fg.equals(context.theme.text.muted)).toBe(true)
+    for (const key of ["switch", "scope", "visibleSkills", "preview", "mention"]) {
+      expect(nodeOf(view, `skills-sider.${key}`)).toBeDefined()
+    }
+    // Settings rows still cycle across exactly the 5 options; version is not a selectable row.
+    view.mockInput.pressKey("HOME")
+    for (let index = 0; index < 5; index++) view.mockInput.pressArrow("down")
+    await view.waitForFrame((frame) => frame.includes("Show sidebar"))
+    expect(nodeOf(view, "skills-sider.switch").backgroundColor.equals(context.theme.surface("dialog").background.action.primary.focused)).toBe(true)
+    expect(cell(view, "manager-dialog.version")).toBe("v1.1.0")
+
+    for (const page of ["mcp", "skill", "filter"] as const) {
+      await clickNode(view, `manager-dialog.nav.${page}`)
+      await view.flush()
+      expect(view.renderer.root.findDescendantById("manager-dialog.version")).toBeUndefined()
+    }
+    await clickNode(view, "manager-dialog.nav.settings")
+    await view.waitForFrame((frame) => frame.includes("Show sidebar") && frame.includes("Display scope"))
+    expect(cell(view, "manager-dialog.version")).toBe("v1.1.0")
+  })
+})
+
+test("SKILL page meta counts all registered skills by source and shows visible/total when filtered", async () => {
+  const context = makeContext({
+    skills: () => filterSkills,
+    prefs: { filters: { ...DEFAULT_MANAGER_FILTERS, skillSource: "proj" } },
+  })
+  await withSider(context, async (view, host) => {
+    host.open()
+    await view.waitForFrame((frame) => frame.includes("Show sidebar"))
+    await clickNode(view, "manager-dialog.nav.skill")
+    await view.waitForFrame((frame) => frame.includes("1/5 skills · proj 1 · user 1 · plug 1 · core 1 · ext 1"))
+    expect(cell(view, "manager-skill.meta")).toBe("1/5 skills · proj 1 · user 1 · plug 1 · core 1 · ext 1")
+
+    await clickNode(view, "manager-dialog.nav.filter")
+    await view.waitForFrame((frame) => frame.includes("MCP status") && frame.includes("SKILL name"))
+    await clickNode(view, "manager-filter.clear")
+    await view.waitForFrame((frame) => frame.includes("Filters cleared"))
+    await clickNode(view, "manager-dialog.nav.skill")
+    await view.waitForFrame((frame) => frame.includes("5 skills · proj 1 · user 1 · plug 1 · core 1 · ext 1"))
+    expect(cell(view, "manager-skill.meta")).toBe("5 skills · proj 1 · user 1 · plug 1 · core 1 · ext 1")
+  })
+})
+
+test("SKILL page meta shows zero source categories and works for an empty list", async () => {
+  const skills = [
+    { id: "p1", name: "P1", description: "", path: join(process.cwd(), ".opencode", "skills", "p1", "SKILL.md"), content: "" },
+    { id: "p2", name: "P2", description: "", path: join(process.cwd(), ".opencode", "skills", "p2", "SKILL.md"), content: "" },
+    { id: "e1", name: "E1", description: "", path: "/srv/external/e1/SKILL.md", content: "" },
+  ]
+  const context = makeContext({ skills: () => skills })
+  await withSider(context, async (view, host) => {
+    host.open()
+    await view.waitForFrame((frame) => frame.includes("Show sidebar"))
+    await clickNode(view, "manager-dialog.nav.skill")
+    await view.waitForFrame((frame) => frame.includes("3 skills · proj 2 · user 0 · plug 0 · core 0 · ext 1"))
+    expect(cell(view, "manager-skill.meta")).toBe("3 skills · proj 2 · user 0 · plug 0 · core 0 · ext 1")
+  })
+
+  const emptyContext = makeContext({ skills: () => [] })
+  await withSider(emptyContext, async (view, host) => {
+    host.open()
+    await view.waitForFrame((frame) => frame.includes("Show sidebar"))
+    await clickNode(view, "manager-dialog.nav.skill")
+    await view.waitForFrame((frame) => frame.includes("0 skills · proj 0 · user 0 · plug 0 · core 0 · ext 0"))
+    expect(cell(view, "manager-skill.meta")).toBe("0 skills · proj 0 · user 0 · plug 0 · core 0 · ext 0")
+    expect(nodeOf(view, "manager-skill.add")).toBeDefined()
+  })
+})
+
+test("SKILL page meta stays a single truncated line at narrow widths", async () => {
+  const context = makeContext({ skills: () => filterSkills })
+  await withSider(context, async (view, host) => {
+    host.open()
+    await view.waitForFrame((frame) => frame.includes("Show sidebar"))
+    await clickNode(view, "manager-dialog.nav.skill")
+    await view.waitForFrame((frame) => frame.includes("5 skills · proj 1"))
+    const meta = nodeOf(view, "manager-skill.meta")
+    expect(meta.height).toBe(1)
+    expect(meta.width).toBeGreaterThan(0)
+    const metaLine = view.captureCharFrame().split("\n")[meta.y]
+    expect(metaLine.trimEnd().length).toBeLessThanOrEqual(meta.x + meta.width)
+    expect(nodeOf(view, "manager-skill.add").y).toBeGreaterThan(meta.y)
+  }, { width: 44, height: 16 })
+})
+
+test("manager SKILL list token column estimates SKILL.md content bytes/4 while detail keeps the listing estimate", async () => {
+  const skills = [
+    { id: "empty", name: "Empty", description: "Empty", content: "" },
+    { id: "tiny", name: "Tiny", description: "Tiny", content: "abcd" },
+    { id: "big", name: "Big", description: "Big", content: "x".repeat(4800) },
+    { id: "hidden", name: "Hidden Body", content: "y".repeat(5200) },
+  ]
+  expect(estimateTokens(skills[0].content)).toBe(0)
+  expect(estimateTokens(skills[1].content)).toBe(1)
+  expect(estimateTokens(skills[2].content)).toBe(1200)
+  expect(estimateTokens(skills[3].content)).toBe(1300)
+  expect(estimateSkillTokens(skills[3], "listing")).toBe(0)
+  const context = makeContext({ skills: () => skills })
+  await withSider(context, async (view, host) => {
+    host.open()
+    await view.waitForFrame((frame) => frame.includes("Show sidebar"))
+    await clickNode(view, "manager-dialog.nav.skill")
+    await view.waitForFrame((frame) => frame.includes("4 skills · proj 0 · user 0 · plug 0 · core 0 · ext 4"))
+
+    expect(cell(view, "manager-skill.empty")).toContain("~0")
+    expect(cell(view, "manager-skill.tiny")).toContain("~1")
+    expect(cell(view, "manager-skill.big")).toContain("~1.2k")
+    expect(cell(view, "manager-skill.hidden")).toContain("~1.3k")
+    const listingBig = `~${formatTokenCount(estimateSkillTokens(skills[2], "listing")!)}`
+    expect(listingBig).not.toBe("~1.2k")
+    expect(cell(view, "manager-skill.big")).not.toContain(listingBig)
+    expect(cell(view, "manager-skill.hidden")).not.toContain("~0")
+
+    // Hidden/no-description skill: list uses content size (>0), detail still reports listing estimate ~0.
+    await clickNode(view, "manager-skill.hidden")
+    await view.waitForFrame((frame) => frame.includes("name: Hidden Body"))
+    expect(view.captureCharFrame()).toContain("tokens: ~0 (list entry estimate)")
+    await clickNode(view, "manager-skill.detail.back")
+    await view.waitForFrame((frame) => frame.includes("4 skills · proj 0 · user 0 · plug 0 · core 0 · ext 4"))
+
+    // Detail page keeps the original listing estimate wording even when content estimate differs.
+    await clickNode(view, "manager-skill.big")
+    await view.waitForFrame((frame) => frame.includes("name: Big"))
+    expect(view.captureCharFrame()).toContain(`tokens: ${listingBig} (list entry estimate)`)
+    expect(view.captureCharFrame()).not.toContain("tokens: ~1.2k")
+  })
 })

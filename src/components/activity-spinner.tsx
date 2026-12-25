@@ -7,7 +7,6 @@ import type { RGBA } from "@opentui/core"
 
 export const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const
 export const SPINNER_INTERVAL_MS = 100
-export const USED_GLYPH = "✦"
 export const USED_COLOR = "#60a5fa"
 
 export function ActivityIndicator(props: {
@@ -32,7 +31,7 @@ export function ActivityIndicator(props: {
 
   return (
     <text flexShrink={0} fg={props.active() ? props.color() : used() ? USED_COLOR : props.color()}>
-      {props.active() ? SPINNER_FRAMES[frame()] : used() ? USED_GLYPH : (props.idle ?? "•")}
+      {props.active() ? SPINNER_FRAMES[frame()] : (props.idle ?? "•")}
     </text>
   )
 }
