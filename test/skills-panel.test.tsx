@@ -5972,7 +5972,7 @@ test("manager import under an aliased workspace reports success without a false 
       await view.flush()
       view.mockInput.typeText(sourceDir)
       await view.flush()
-      expect(view.captureCharFrame()).toContain("src/foo")
+      expect(view.captureCharFrame()).toMatch(/src[\\/]foo/)
       registry = [{
         id: "foo", name: "foo", description: "Imported",
         path: join(aliasWorkspace, ".opencode", "skills", "foo", "SKILL.md"), content: "",
