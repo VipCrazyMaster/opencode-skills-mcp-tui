@@ -10,7 +10,7 @@ import type { SkillDisplayMode, SkillSummary } from "../skill-data"
 import type { SidebarTab } from "../sidebar-types"
 import { mixRgba, pickContrastColor } from "../color-utils"
 import { SPINNER_FRAMES, SPINNER_INTERVAL_MS } from "./activity-spinner"
-import { useBreathingColor } from "./breathing"
+import { mixRgb, useBreathingWeight, useMinimumActive } from "./breathing"
 import { McpPanel } from "./mcp-panel"
 import { SkillsPanel } from "./skills-panel"
 
@@ -230,12 +230,11 @@ export function SkillsMcpBar(props: SkillsMcpBarProps) {
   const normalColor = () => props.themeMode() === "light" ? "#000000" : "#ffffff"
 
   // MCP badge: bright accent-200 solid when selected; dimmed purple tint when unselected.
-  const mcpColors = createMemo(() => {
+  const mcpPalette = (selected: boolean, isHovered: boolean) => {
     const theme = props.theme()
     const hue = theme.hue.accent
     const base = theme.background.base
-    const isHovered = hovered() === "mcp"
-    if (props.activeTab() === "mcp") {
+    if (selected) {
       const selectedBg = hue[200]
       const bg = isHovered ? mixRgba(selectedBg, hue[300], 0.25) : selectedBg
       const fg = pickContrastColor(selectedBg, [base, theme.text.base, hue[900]])
@@ -249,15 +248,15 @@ export function SkillsMcpBar(props: SkillsMcpBarProps) {
     const fg = mixRgba(rawFg, unselectedBg, isHovered ? 0.15 : 0.35)
     const countBg = mixRgba(bg, hue[600], 0.35)
     return { bg, fg, countBg, countFg: fg }
-  })
+  }
+  const mcpColors = createMemo(() => mcpPalette(props.activeTab() === "mcp", hovered() === "mcp"))
 
   // SKILL badge: bright success solid when selected; dimmed green tint when unselected.
-  const skillColors = createMemo(() => {
+  const skillPalette = (selected: boolean, isHovered: boolean) => {
     const theme = props.theme()
     const green = theme.text.feedback.success.base
     const base = theme.background.base
-    const isHovered = hovered() === "skill"
-    if (props.activeTab() === "skill") {
+    if (selected) {
       const selectedBg = green
       const bg = isHovered ? mixRgba(selectedBg, theme.text.base, 0.15) : selectedBg
       const fg = pickContrastColor(selectedBg, [base, theme.text.base])
@@ -271,15 +270,24 @@ export function SkillsMcpBar(props: SkillsMcpBarProps) {
     const fg = mixRgba(rawFg, unselectedBg, isHovered ? 0.15 : 0.35)
     const countBg = mixRgba(bg, green, 0.35)
     return { bg, fg, countBg, countFg: fg }
-  })
+  }
+  const skillColors = createMemo(() => skillPalette(props.activeTab() === "skill", hovered() === "skill"))
 
-  const mcpInvoking = createMemo(() => {
+  // While invoking, the icon breathes smoothly (1400ms period, 55ms frames, sine ease-in-out)
+  // between the badge's highlighted-state icon color and its non-highlighted-state icon color.
+  const mcpInvoking = useMinimumActive(createMemo(() => {
     const s = props.invoking()
     return s != null && s.size > 0
-  })
-  const mcpIconFg = useBreathingColor(mcpInvoking, () => mcpColors().fg, () => normalColor())
-  const skillInvoking = createMemo(() => props.invokingIDs().size > 0)
-  const skillIconFg = useBreathingColor(skillInvoking, () => skillColors().fg, () => normalColor())
+  }))
+  const mcpBreath = useBreathingWeight(mcpInvoking)
+  const mcpIconFg = () => !mcpInvoking()
+    ? mcpColors().fg
+    : mixRgb(mcpPalette(false, false).fg, mcpPalette(true, false).fg, mcpBreath())
+  const skillInvoking = useMinimumActive(createMemo(() => props.invokingIDs().size > 0))
+  const skillBreath = useBreathingWeight(skillInvoking)
+  const skillIconFg = () => !skillInvoking()
+    ? skillColors().fg
+    : mixRgb(skillPalette(false, false).fg, skillPalette(true, false).fg, skillBreath())
 
   const refreshHover = () => hovered() === "refresh"
   const refreshHoverBg = (): RGBA | undefined => refreshHover() ? props.theme().background.raised.base : undefined

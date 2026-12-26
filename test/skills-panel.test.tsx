@@ -5499,16 +5499,14 @@ test("MCP purple and SKILL green badge colors, hover mixing, bold selection and 
   }, { width: 60, height: 16 })
 })
 
-test("invoking MCP and SKILL badges breathe their header icons toward white instead of green", async () => {
+test("invoking MCP and SKILL badges blink their icons between highlighted and non-highlighted colors", async () => {
   const [messages, setMessages] = createSignal<any[]>([])
-  const green = RGBA.fromHex("#22c55e")
   const context = makeContext({
     skills: () => [{ id: "alpha", name: "Alpha", description: "Alpha" }],
     mcpServers: () => [{ name: "srv", status: { status: "connected" } }],
     messages,
     prefs: { activeTab: "mcp", collapsed: false },
   })
-  context.theme.text.feedback.success.base = green
   await withPanel(context, async (view) => {
     await view.waitForFrame((frame) => frame.includes("srv") && frame.includes("SKILL  1"))
     const header = nodeOf(view, "mcp-skill-bar.header")
@@ -5519,31 +5517,52 @@ test("invoking MCP and SKILL badges breathe their header icons toward white inst
     }
     const mcpIconFg = () => iconFg("\u{29C9}")
     const skillIconFg = () => iconFg("\u{2756}")
-    const distanceToWhite = (rgba: RGBA) => Math.max(1 - rgba.r, 1 - rgba.g, 1 - rgba.b)
-    // Base icon colors are visibly not white, so breathing toward white is observable.
+    // Compute the two icon colors from the same palette rules: selected (highlight) vs unselected (normal).
+    const theme = context.theme
+    const mcpSelectedFg = pickContrastColor(theme.hue.accent[200], [theme.background.base, theme.text.base, theme.hue.accent[900]])
+    const mcpUnselectedBg = mixRgba(theme.background.base, theme.hue.accent[400], 0.30)
+    const mcpUnselectedFg = mixRgba(
+      pickContrastColor(mcpUnselectedBg, [theme.hue.accent[200], theme.hue.accent[800], theme.hue.accent[900]]),
+      mcpUnselectedBg,
+      0.35,
+    )
+    const green = theme.text.feedback.success.base
+    const skillSelectedFg = pickContrastColor(green, [theme.background.base, theme.text.base])
+    const skillUnselectedBg = mixRgba(theme.background.base, green, 0.26)
+    const skillUnselectedFg = mixRgba(
+      pickContrastColor(skillUnselectedBg, [green, mixRgba(green, theme.text.base, 0.55)]),
+      skillUnselectedBg,
+      0.35,
+    )
     const baseMcp = mcpIconFg()
     const baseSkill = skillIconFg()
-    expect(distanceToWhite(baseMcp)).toBeGreaterThan(0.1)
-    expect(distanceToWhite(baseSkill)).toBeGreaterThan(0.1)
+    const distanceTo = (rgba: RGBA, target: RGBA) =>
+      Math.max(Math.abs(rgba.r - target.r), Math.abs(rgba.g - target.g), Math.abs(rgba.b - target.b))
+    expect(mcpSelectedFg.equals(mcpUnselectedFg)).toBe(false)
+    expect(skillSelectedFg.equals(skillUnselectedFg)).toBe(false)
 
-    // Running MCP call: the MCP icon breathes to white (~700ms half period); SKILL stays at base.
+    // Running MCP call: the MCP icon breathes smoothly between non-highlighted and highlighted colors; SKILL stays at its normal color.
     setMessages([
       { type: "user", text: "go" },
       { type: "assistant", content: [{ type: "tool", name: "srv_ping", state: { status: "running" } }] },
     ])
-    await waitUntil(view, () => distanceToWhite(mcpIconFg()) < 0.08, 2500)
-    expect(mcpIconFg().equals(green)).toBe(false)
-    expect(distanceToWhite(mcpIconFg())).toBeLessThan(distanceToWhite(baseMcp))
+    await waitUntil(view, () => distanceTo(mcpIconFg(), mcpSelectedFg) < 0.08, 2500)
+    const breathMcp = mcpIconFg()
+    expect(distanceTo(breathMcp, mcpUnselectedFg)).toBeGreaterThan(0.1)
     expect(skillIconFg().equals(baseSkill)).toBe(true)
+    // Returns toward the non-highlighted color on the second half of the 1400ms cycle.
+    await waitUntil(view, () => distanceTo(mcpIconFg(), mcpUnselectedFg) < 0.08, 2500)
 
-    // Running SKILL invocation: the SKILL icon breathes to white while MCP returns to its base color.
+    // Running SKILL invocation: the SKILL icon breathes smoothly between non-highlighted and highlighted colors.
     setMessages([
       { type: "user", text: "go" },
       { type: "assistant", content: [{ type: "tool", name: "skill", state: { status: "running", input: { id: "alpha" } } }] },
     ])
-    await waitUntil(view, () => distanceToWhite(skillIconFg()) < 0.08 && mcpIconFg().equals(baseMcp), 2500)
-    expect(skillIconFg().equals(green)).toBe(false)
-    expect(distanceToWhite(skillIconFg())).toBeLessThan(distanceToWhite(baseSkill))
+    await waitUntil(view, () => distanceTo(skillIconFg(), skillSelectedFg) < 0.08, 2500)
+    const breathSkill = skillIconFg()
+    expect(distanceTo(breathSkill, skillUnselectedFg)).toBeGreaterThan(0.1)
+    expect(distanceTo(breathSkill, skillSelectedFg)).toBeLessThan(distanceTo(baseSkill, skillSelectedFg))
+    await waitUntil(view, () => distanceTo(skillIconFg(), skillUnselectedFg) < 0.08, 2500)
   }, { width: 60, height: 16 })
 })
 

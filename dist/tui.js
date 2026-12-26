@@ -102,42 +102,80 @@ function ActivityIndicator(props) {
 
 // src/components/breathing.ts
 import { createEffect as createEffect2, createSignal as createSignal2, onCleanup as onCleanup2 } from "solid-js";
-import { RGBA as RGBA2 } from "@opentui/core";
+import { RGBA as RGBA2, Timeline } from "@opentui/core";
 var BREATHING_PERIOD_MS = 1400;
 var BREATHING_INTERVAL_MS = 55;
-var toRgba = (color) => typeof color === "string" ? RGBA2.fromHex(color) : color;
-var nowMs = () => performance.now();
-function breathingWeight(elapsedMs) {
-  const phase = (elapsedMs % BREATHING_PERIOD_MS + BREATHING_PERIOD_MS) % BREATHING_PERIOD_MS;
-  return 0.5 - 0.5 * Math.cos(2 * Math.PI * phase / BREATHING_PERIOD_MS);
-}
+var BREATHING_MIN_ACTIVE_MS = 1500;
 function mixRgb(base, highlight, weight) {
   const inverse = 1 - weight;
   return RGBA2.fromValues(base.r * inverse + highlight.r * weight, base.g * inverse + highlight.g * weight, base.b * inverse + highlight.b * weight, base.a);
 }
-function breathingColor(base, highlight, elapsedMs) {
-  return mixRgb(toRgba(base), toRgba(highlight), breathingWeight(elapsedMs));
-}
-function useBreathingColor(active, base, highlight) {
-  const [elapsed, setElapsed] = createSignal2(0);
+function useMinimumActive(active, minMs = BREATHING_MIN_ACTIVE_MS) {
+  const [held, setHeld] = createSignal2(false);
+  let timer;
+  const clear = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  };
   createEffect2(() => {
-    if (!active()) {
-      setElapsed(0);
+    const nowActive = active();
+    clear();
+    if (nowActive) {
+      setHeld(true);
       return;
     }
-    setElapsed(0);
-    const started = nowMs();
-    const timer = setInterval(() => {
-      setElapsed(nowMs() - started);
-    }, BREATHING_INTERVAL_MS);
-    onCleanup2(() => clearInterval(timer));
+    if (!held())
+      return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      setHeld(false);
+    }, minMs);
   });
-  return () => {
-    const baseColor = base();
-    if (!active())
-      return toRgba(baseColor);
-    return breathingColor(baseColor, highlight?.() ?? baseColor, elapsed());
+  onCleanup2(clear);
+  return held;
+}
+function useBreathingWeight(active) {
+  const [weight, setWeight] = createSignal2(0);
+  const target = { value: 0 };
+  const timeline = new Timeline({ duration: BREATHING_PERIOD_MS, loop: true, autoplay: false });
+  timeline.add(target, {
+    value: 1,
+    duration: BREATHING_PERIOD_MS / 2,
+    ease: "inOutSine",
+    alternate: true,
+    loop: true,
+    onUpdate: () => setWeight(target.value)
+  });
+  let timer;
+  let last = 0;
+  const stop = () => {
+    if (timer !== undefined) {
+      clearInterval(timer);
+      timer = undefined;
+    }
   };
+  createEffect2(() => {
+    stop();
+    if (active()) {
+      target.value = 0;
+      setWeight(0);
+      timeline.restart();
+      last = performance.now();
+      timer = setInterval(() => {
+        const now = performance.now();
+        timeline.update(Math.max(0, now - last));
+        last = now;
+      }, BREATHING_INTERVAL_MS);
+      return;
+    }
+    timeline.pause();
+    target.value = 0;
+    setWeight(0);
+  });
+  onCleanup2(stop);
+  return weight;
 }
 
 // src/components/mcp-panel.tsx
@@ -993,12 +1031,11 @@ function SkillsMcpBar(props) {
     skillCount: props.skills().length
   }));
   const normalColor = () => props.themeMode() === "light" ? "#000000" : "#ffffff";
-  const mcpColors = createMemo2(() => {
+  const mcpPalette = (selected, isHovered) => {
     const theme = props.theme();
     const hue = theme.hue.accent;
     const base = theme.background.base;
-    const isHovered = hovered() === "mcp";
-    if (props.activeTab() === "mcp") {
+    if (selected) {
       const selectedBg = hue[200];
       const bg2 = isHovered ? mixRgba(selectedBg, hue[300], 0.25) : selectedBg;
       const fg2 = pickContrastColor(selectedBg, [base, theme.text.base, hue[900]]);
@@ -1022,13 +1059,13 @@ function SkillsMcpBar(props) {
       countBg,
       countFg: fg
     };
-  });
-  const skillColors = createMemo2(() => {
+  };
+  const mcpColors = createMemo2(() => mcpPalette(props.activeTab() === "mcp", hovered() === "mcp"));
+  const skillPalette = (selected, isHovered) => {
     const theme = props.theme();
     const green = theme.text.feedback.success.base;
     const base = theme.background.base;
-    const isHovered = hovered() === "skill";
-    if (props.activeTab() === "skill") {
+    if (selected) {
       const selectedBg = green;
       const bg2 = isHovered ? mixRgba(selectedBg, theme.text.base, 0.15) : selectedBg;
       const fg2 = pickContrastColor(selectedBg, [base, theme.text.base]);
@@ -1052,14 +1089,17 @@ function SkillsMcpBar(props) {
       countBg,
       countFg: fg
     };
-  });
-  const mcpInvoking = createMemo2(() => {
+  };
+  const skillColors = createMemo2(() => skillPalette(props.activeTab() === "skill", hovered() === "skill"));
+  const mcpInvoking = useMinimumActive(createMemo2(() => {
     const s = props.invoking();
     return s != null && s.size > 0;
-  });
-  const mcpIconFg = useBreathingColor(mcpInvoking, () => mcpColors().fg, () => normalColor());
-  const skillInvoking = createMemo2(() => props.invokingIDs().size > 0);
-  const skillIconFg = useBreathingColor(skillInvoking, () => skillColors().fg, () => normalColor());
+  }));
+  const mcpBreath = useBreathingWeight(mcpInvoking);
+  const mcpIconFg = () => !mcpInvoking() ? mcpColors().fg : mixRgb(mcpPalette(false, false).fg, mcpPalette(true, false).fg, mcpBreath());
+  const skillInvoking = useMinimumActive(createMemo2(() => props.invokingIDs().size > 0));
+  const skillBreath = useBreathingWeight(skillInvoking);
+  const skillIconFg = () => !skillInvoking() ? skillColors().fg : mixRgb(skillPalette(false, false).fg, skillPalette(true, false).fg, skillBreath());
   const refreshHover = () => hovered() === "refresh";
   const refreshHoverBg = () => refreshHover() ? props.theme().background.raised.base : undefined;
   const refreshFg = () => props.refreshing() ? props.theme().text.muted : refreshHover() ? props.theme().text.base : props.theme().text.muted;

@@ -1,23 +1,19 @@
 /** @jsxImportSource @opentui/solid */
 
+// Smooth 1400ms breathing (0 → 1 → 0, sine ease-in-out) using OpenTUI's Timeline
+// animation primitives (`inOutSine`, alternate half-cycles) driven at ~55ms frames.
 import { createEffect, createSignal, onCleanup } from "solid-js"
 import type { Accessor } from "solid-js"
-import { RGBA } from "@opentui/core"
+import { RGBA, Timeline } from "@opentui/core"
 
 export const BREATHING_PERIOD_MS = 1400
 export const BREATHING_INTERVAL_MS = 55
+/** Keep short tool calls visibly animated for at least one full breathing cycle. */
+export const BREATHING_MIN_ACTIVE_MS = 1500
 
 const toRgba = (color: string | RGBA): RGBA => (typeof color === "string" ? RGBA.fromHex(color) : color)
 
 declare const performance: { now(): number }
-
-const nowMs = (): number => performance.now()
-
-/** Sine ease-in-out weight: 0 → 1 → 0 over one period. */
-export function breathingWeight(elapsedMs: number): number {
-  const phase = ((elapsedMs % BREATHING_PERIOD_MS) + BREATHING_PERIOD_MS) % BREATHING_PERIOD_MS
-  return 0.5 - 0.5 * Math.cos((2 * Math.PI * phase) / BREATHING_PERIOD_MS)
-}
 
 /** RGB-only linear blend; alpha stays `base.a`. */
 export function mixRgb(base: RGBA, highlight: RGBA, weight: number): RGBA {
@@ -30,31 +26,76 @@ export function mixRgb(base: RGBA, highlight: RGBA, weight: number): RGBA {
   )
 }
 
-export function breathingColor(base: string | RGBA, highlight: string | RGBA, elapsedMs: number): RGBA {
-  return mixRgb(toRgba(base), toRgba(highlight), breathingWeight(elapsedMs))
-}
-
-export function useBreathingColor(
-  active: Accessor<boolean>,
-  base: Accessor<string | RGBA>,
-  highlight?: Accessor<string | RGBA>,
-): Accessor<RGBA> {
-  const [elapsed, setElapsed] = createSignal(0)
+/** Hold `active` true for at least `minMs` after each activation so fast tool calls stay visible. */
+export function useMinimumActive(active: Accessor<boolean>, minMs = BREATHING_MIN_ACTIVE_MS): Accessor<boolean> {
+  const [held, setHeld] = createSignal(false)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const clear = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+  }
   createEffect(() => {
-    if (!active()) {
-      setElapsed(0)
+    const nowActive = active()
+    clear()
+    if (nowActive) {
+      setHeld(true)
       return
     }
-    setElapsed(0)
-    const started = nowMs()
-    const timer = setInterval(() => {
-      setElapsed(nowMs() - started)
-    }, BREATHING_INTERVAL_MS)
-    onCleanup(() => clearInterval(timer))
+    if (!held()) return
+    timer = setTimeout(() => {
+      timer = undefined
+      setHeld(false)
+    }, minMs)
   })
-  return () => {
-    const baseColor = base()
-    if (!active()) return toRgba(baseColor)
-    return breathingColor(baseColor, highlight?.() ?? baseColor, elapsed())
+  onCleanup(clear)
+  return held
+}
+
+/**
+ * 0 → 1 → 0 sine ease-in-out breathing weight over 1400ms.
+ * Uses OpenTUI's Timeline with two 700ms alternate `inOutSine` half-cycles,
+ * updated every 55ms (~50–60ms frame interval).
+ */
+export function useBreathingWeight(active: Accessor<boolean>): Accessor<number> {
+  const [weight, setWeight] = createSignal(0)
+  const target = { value: 0 }
+  const timeline = new Timeline({ duration: BREATHING_PERIOD_MS, loop: true, autoplay: false })
+  timeline.add(target, {
+    value: 1,
+    duration: BREATHING_PERIOD_MS / 2,
+    ease: "inOutSine",
+    alternate: true,
+    loop: true,
+    onUpdate: () => setWeight(target.value),
+  })
+  let timer: ReturnType<typeof setInterval> | undefined
+  let last = 0
+  const stop = () => {
+    if (timer !== undefined) {
+      clearInterval(timer)
+      timer = undefined
+    }
   }
+  createEffect(() => {
+    stop()
+    if (active()) {
+      target.value = 0
+      setWeight(0)
+      timeline.restart()
+      last = performance.now()
+      timer = setInterval(() => {
+        const now = performance.now()
+        timeline.update(Math.max(0, now - last))
+        last = now
+      }, BREATHING_INTERVAL_MS)
+      return
+    }
+    timeline.pause()
+    target.value = 0
+    setWeight(0)
+  })
+  onCleanup(stop)
+  return weight
 }
