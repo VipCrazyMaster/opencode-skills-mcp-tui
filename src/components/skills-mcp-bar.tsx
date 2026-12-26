@@ -35,7 +35,6 @@ export interface HeaderLayout {
   showSkillTab: boolean
   /** Always 0 when `showSkillTab` is false; otherwise 2, 1 (and 0 in the extreme fallback). */
   sepWidth: number
-  dotSlotWidth: number
   minSpacerWidth: number
   /** Always 2. */
   gearWidth: number
@@ -52,7 +51,6 @@ interface LayoutCandidate {
   showIcon: boolean
   showCount: boolean
   sepWidth: number
-  dotSlotWidth: number
   minSpacerWidth: number
 }
 
@@ -76,12 +74,12 @@ function naturalWidthOf(
   const skillWidth = showSkillTab
     ? candidate.sepWidth + badgeWidthOf(candidate, SKILL_LABEL, skillCount)
     : 0
-  return 2 + mcpWidth + skillWidth + candidate.dotSlotWidth + candidate.minSpacerWidth + DIVIDER_WIDTH + REFRESH_WIDTH + GEAR_WIDTH
+  return 2 + mcpWidth + skillWidth + candidate.minSpacerWidth + DIVIDER_WIDTH + REFRESH_WIDTH + GEAR_WIDTH
 }
 
 /**
  * Deterministic width degradation for the merged header:
- * wide → medium → compact → minimal, then an extreme fallback below 20 columns.
+ * wide → medium → compact → minimal, then an extreme fallback below 19 columns.
  * The first tier whose natural width fits `input.width` wins.
  */
 export function computeHeaderLayout(input: {
@@ -97,7 +95,6 @@ export function computeHeaderLayout(input: {
       showIcon: true,
       showCount: true,
       sepWidth: showSkillTab ? 2 : 0,
-      dotSlotWidth: 2,
       minSpacerWidth: 1,
     },
     {
@@ -106,7 +103,6 @@ export function computeHeaderLayout(input: {
       showIcon: true,
       showCount: true,
       sepWidth: showSkillTab ? 1 : 0,
-      dotSlotWidth: 2,
       minSpacerWidth: 1,
     },
     {
@@ -115,7 +111,6 @@ export function computeHeaderLayout(input: {
       showIcon: false,
       showCount: true,
       sepWidth: showSkillTab ? 1 : 0,
-      dotSlotWidth: 2,
       minSpacerWidth: 1,
     },
     {
@@ -124,7 +119,6 @@ export function computeHeaderLayout(input: {
       showIcon: false,
       showCount: false,
       sepWidth: showSkillTab ? 1 : 0,
-      dotSlotWidth: 2,
       minSpacerWidth: 1,
     },
   ]
@@ -142,7 +136,6 @@ export function computeHeaderLayout(input: {
         skillCount,
         showSkillTab,
         sepWidth: candidate.sepWidth,
-        dotSlotWidth: candidate.dotSlotWidth,
         minSpacerWidth: candidate.minSpacerWidth,
         gearWidth: GEAR_WIDTH,
         dividerWidth: DIVIDER_WIDTH,
@@ -157,7 +150,6 @@ export function computeHeaderLayout(input: {
     showIcon: false,
     showCount: false,
     sepWidth: 0,
-    dotSlotWidth: 1,
     minSpacerWidth: 0,
   }
   return {
@@ -171,7 +163,6 @@ export function computeHeaderLayout(input: {
     skillCount,
     showSkillTab,
     sepWidth: fallback.sepWidth,
-    dotSlotWidth: fallback.dotSlotWidth,
     minSpacerWidth: fallback.minSpacerWidth,
     gearWidth: GEAR_WIDTH,
     dividerWidth: DIVIDER_WIDTH,
@@ -286,18 +277,6 @@ export function SkillsMcpBar(props: SkillsMcpBarProps) {
   const refreshFg = () => props.refreshing() ? props.theme().text.muted : refreshHover() ? props.theme().text.base : props.theme().text.muted
   const gearHoverBg = (): RGBA | undefined => hovered() === "gear" ? props.theme().background.raised.base : undefined
   const gearHoverFg = () => hovered() === "gear" ? props.theme().text.base : props.theme().text.muted
-
-  const mcpDotColor = (): RGBA | undefined => {
-    const servers = props.servers()
-    if (servers.length === 0) return undefined
-    const theme = props.theme()
-    if (servers.some((server) => server.status.status === "failed")) return theme.text.feedback.error.base
-    if (servers.some((server) => server.status.status === "needs_auth")) return theme.text.feedback.warning.base
-    if (servers.some((server) => server.status.status === "disabled" || server.status.status === "pending")) {
-      return theme.text.muted
-    }
-    return undefined
-  }
 
   const guardDown = (event: MouseEvent) => {
     event.preventDefault()
@@ -442,18 +421,6 @@ export function SkillsMcpBar(props: SkillsMcpBarProps) {
             </Show>
           </box>
         </Show>
-
-        <text
-          id="mcp-skill-bar.status-dot"
-          height={1}
-          width={layout().dotSlotWidth}
-          flexShrink={0}
-          wrapMode="none"
-          fg={mcpDotColor() ?? props.theme().text.muted}
-          onMouseMove={clearHover}
-        >
-          {mcpDotColor() ? "•" : " "}
-        </text>
 
         <box
           flexGrow={1}

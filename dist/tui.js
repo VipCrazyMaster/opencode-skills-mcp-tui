@@ -846,7 +846,7 @@ function badgeWidthOf(candidate, label, count) {
 function naturalWidthOf(candidate, showSkillTab, mcpCount, skillCount) {
   const mcpWidth = badgeWidthOf(candidate, MCP_LABEL, mcpCount);
   const skillWidth = showSkillTab ? candidate.sepWidth + badgeWidthOf(candidate, SKILL_LABEL, skillCount) : 0;
-  return 2 + mcpWidth + skillWidth + candidate.dotSlotWidth + candidate.minSpacerWidth + DIVIDER_WIDTH + REFRESH_WIDTH + GEAR_WIDTH;
+  return 2 + mcpWidth + skillWidth + candidate.minSpacerWidth + DIVIDER_WIDTH + REFRESH_WIDTH + GEAR_WIDTH;
 }
 function computeHeaderLayout(input) {
   const showSkillTab = input.switchOn;
@@ -858,7 +858,6 @@ function computeHeaderLayout(input) {
     showIcon: true,
     showCount: true,
     sepWidth: showSkillTab ? 2 : 0,
-    dotSlotWidth: 2,
     minSpacerWidth: 1
   }, {
     tier: "medium",
@@ -866,7 +865,6 @@ function computeHeaderLayout(input) {
     showIcon: true,
     showCount: true,
     sepWidth: showSkillTab ? 1 : 0,
-    dotSlotWidth: 2,
     minSpacerWidth: 1
   }, {
     tier: "compact",
@@ -874,7 +872,6 @@ function computeHeaderLayout(input) {
     showIcon: false,
     showCount: true,
     sepWidth: showSkillTab ? 1 : 0,
-    dotSlotWidth: 2,
     minSpacerWidth: 1
   }, {
     tier: "minimal",
@@ -882,7 +879,6 @@ function computeHeaderLayout(input) {
     showIcon: false,
     showCount: false,
     sepWidth: showSkillTab ? 1 : 0,
-    dotSlotWidth: 2,
     minSpacerWidth: 1
   }];
   for (const candidate of candidates) {
@@ -899,7 +895,6 @@ function computeHeaderLayout(input) {
         skillCount,
         showSkillTab,
         sepWidth: candidate.sepWidth,
-        dotSlotWidth: candidate.dotSlotWidth,
         minSpacerWidth: candidate.minSpacerWidth,
         gearWidth: GEAR_WIDTH,
         dividerWidth: DIVIDER_WIDTH,
@@ -914,7 +909,6 @@ function computeHeaderLayout(input) {
     showIcon: false,
     showCount: false,
     sepWidth: 0,
-    dotSlotWidth: 1,
     minSpacerWidth: 0
   };
   return {
@@ -928,7 +922,6 @@ function computeHeaderLayout(input) {
     skillCount,
     showSkillTab,
     sepWidth: fallback.sepWidth,
-    dotSlotWidth: fallback.dotSlotWidth,
     minSpacerWidth: fallback.minSpacerWidth,
     gearWidth: GEAR_WIDTH,
     dividerWidth: DIVIDER_WIDTH,
@@ -1025,20 +1018,6 @@ function SkillsMcpBar(props) {
   const refreshFg = () => props.refreshing() ? props.theme().text.muted : refreshHover() ? props.theme().text.base : props.theme().text.muted;
   const gearHoverBg = () => hovered() === "gear" ? props.theme().background.raised.base : undefined;
   const gearHoverFg = () => hovered() === "gear" ? props.theme().text.base : props.theme().text.muted;
-  const mcpDotColor = () => {
-    const servers = props.servers();
-    if (servers.length === 0)
-      return;
-    const theme = props.theme();
-    if (servers.some((server) => server.status.status === "failed"))
-      return theme.text.feedback.error.base;
-    if (servers.some((server) => server.status.status === "needs_auth"))
-      return theme.text.feedback.warning.base;
-    if (servers.some((server) => server.status.status === "disabled" || server.status.status === "pending")) {
-      return theme.text.muted;
-    }
-    return;
-  };
   const guardDown = (event) => {
     event.preventDefault();
     event.stopPropagation();
@@ -1067,7 +1046,7 @@ function SkillsMcpBar(props) {
   const mcpBadgeWidth = () => badgeWidthOf(layout(), layout().mcpLabel, layout().mcpCount);
   const skillBadgeWidth = () => badgeWidthOf(layout(), layout().skillLabel, layout().skillCount);
   return (() => {
-    var _el$ = _$createElement4("box"), _el$2 = _$createElement4("box"), _el$3 = _$createElement4("box"), _el$4 = _$createElement4("text"), _el$5 = _$createElement4("box"), _el$9 = _$createElement4("text"), _el$20 = _$createElement4("text"), _el$21 = _$createElement4("box"), _el$22 = _$createElement4("text"), _el$24 = _$createElement4("box"), _el$25 = _$createElement4("text"), _el$26 = _$createElement4("box"), _el$27 = _$createElement4("text");
+    var _el$ = _$createElement4("box"), _el$2 = _$createElement4("box"), _el$3 = _$createElement4("box"), _el$4 = _$createElement4("text"), _el$5 = _$createElement4("box"), _el$9 = _$createElement4("text"), _el$20 = _$createElement4("box"), _el$21 = _$createElement4("text"), _el$23 = _$createElement4("box"), _el$24 = _$createElement4("text"), _el$25 = _$createElement4("box"), _el$26 = _$createElement4("text");
     _$insertNode3(_el$, _el$2);
     _$setProp4(_el$, "id", "mcp-skill-bar");
     _$setProp4(_el$, "flexDirection", "column");
@@ -1077,9 +1056,8 @@ function SkillsMcpBar(props) {
     _$insertNode3(_el$2, _el$5);
     _$insertNode3(_el$2, _el$20);
     _$insertNode3(_el$2, _el$21);
-    _$insertNode3(_el$2, _el$22);
-    _$insertNode3(_el$2, _el$24);
-    _$insertNode3(_el$2, _el$26);
+    _$insertNode3(_el$2, _el$23);
+    _$insertNode3(_el$2, _el$25);
     _$setProp4(_el$2, "id", "mcp-skill-bar.header");
     _$setProp4(_el$2, "width", "100%");
     _$setProp4(_el$2, "height", 1);
@@ -1295,56 +1273,50 @@ function SkillsMcpBar(props) {
         })()];
       }
     }), _el$20);
-    _$setProp4(_el$20, "id", "mcp-skill-bar.status-dot");
+    _$setProp4(_el$20, "flexGrow", 1);
     _$setProp4(_el$20, "height", 1);
-    _$setProp4(_el$20, "flexShrink", 0);
-    _$setProp4(_el$20, "wrapMode", "none");
     _$setProp4(_el$20, "onMouseMove", clearHover);
-    _$insert4(_el$20, () => mcpDotColor() ? "\u2022" : " ");
-    _$setProp4(_el$21, "flexGrow", 1);
+    _$insertNode3(_el$21, _$createTextNode2(`\u2502`));
+    _$setProp4(_el$21, "id", "mcp-skill-bar.divider");
+    _$setProp4(_el$21, "width", 1);
     _$setProp4(_el$21, "height", 1);
+    _$setProp4(_el$21, "flexShrink", 0);
+    _$setProp4(_el$21, "wrapMode", "none");
     _$setProp4(_el$21, "onMouseMove", clearHover);
-    _$insertNode3(_el$22, _$createTextNode2(`\u2502`));
-    _$setProp4(_el$22, "id", "mcp-skill-bar.divider");
-    _$setProp4(_el$22, "width", 1);
-    _$setProp4(_el$22, "height", 1);
-    _$setProp4(_el$22, "flexShrink", 0);
-    _$setProp4(_el$22, "wrapMode", "none");
-    _$setProp4(_el$22, "onMouseMove", clearHover);
-    _$insertNode3(_el$24, _el$25);
-    _$setProp4(_el$24, "id", "mcp-skill-bar.refresh");
-    _$setProp4(_el$24, "width", 2);
+    _$insertNode3(_el$23, _el$24);
+    _$setProp4(_el$23, "id", "mcp-skill-bar.refresh");
+    _$setProp4(_el$23, "width", 2);
+    _$setProp4(_el$23, "height", 1);
+    _$setProp4(_el$23, "flexShrink", 0);
+    _$setProp4(_el$23, "onMouseDown", guardDown);
     _$setProp4(_el$24, "height", 1);
-    _$setProp4(_el$24, "flexShrink", 0);
-    _$setProp4(_el$24, "onMouseDown", guardDown);
-    _$setProp4(_el$25, "height", 1);
+    _$setProp4(_el$24, "width", 2);
+    _$setProp4(_el$24, "wrapMode", "none");
+    _$setProp4(_el$24, "textAlign", "right");
+    _$insert4(_el$24, refreshGlyph);
+    _$insertNode3(_el$25, _el$26);
+    _$setProp4(_el$25, "id", "mcp-skill-bar.manage");
     _$setProp4(_el$25, "width", 2);
-    _$setProp4(_el$25, "wrapMode", "none");
-    _$setProp4(_el$25, "textAlign", "right");
-    _$insert4(_el$25, refreshGlyph);
-    _$insertNode3(_el$26, _el$27);
-    _$setProp4(_el$26, "id", "mcp-skill-bar.manage");
-    _$setProp4(_el$26, "width", 2);
+    _$setProp4(_el$25, "height", 1);
+    _$setProp4(_el$25, "flexShrink", 0);
+    _$setProp4(_el$25, "onMouseDown", guardDown);
+    _$insertNode3(_el$26, _$createTextNode2(`\u2699`));
     _$setProp4(_el$26, "height", 1);
-    _$setProp4(_el$26, "flexShrink", 0);
-    _$setProp4(_el$26, "onMouseDown", guardDown);
-    _$insertNode3(_el$27, _$createTextNode2(`\u2699`));
-    _$setProp4(_el$27, "height", 1);
-    _$setProp4(_el$27, "width", 2);
-    _$setProp4(_el$27, "wrapMode", "none");
-    _$setProp4(_el$27, "textAlign", "right");
+    _$setProp4(_el$26, "width", 2);
+    _$setProp4(_el$26, "wrapMode", "none");
+    _$setProp4(_el$26, "textAlign", "right");
     _$insert4(_el$, _$createComponent3(Show3, {
       get when() {
         return !props.collapsed();
       },
       get children() {
         return [(() => {
-          var _el$29 = _$createElement4("box");
-          _$setProp4(_el$29, "id", "mcp-skill-bar.gap");
-          _$setProp4(_el$29, "height", 1);
-          _$setProp4(_el$29, "width", "100%");
-          _$setProp4(_el$29, "flexShrink", 0);
-          return _el$29;
+          var _el$28 = _$createElement4("box");
+          _$setProp4(_el$28, "id", "mcp-skill-bar.gap");
+          _$setProp4(_el$28, "height", 1);
+          _$setProp4(_el$28, "width", "100%");
+          _$setProp4(_el$28, "flexShrink", 0);
+          return _el$28;
         })(), _$createComponent3(Show3, {
           get when() {
             return props.activeTab() === "mcp" || !props.switchOn();
@@ -1420,7 +1392,7 @@ function SkillsMcpBar(props) {
       }
     }), null);
     _$effect4((_p$) => {
-      var _v$17 = guardUp(props.onToggleCollapsed), _v$18 = normalColor(), _v$19 = mcpBadgeWidth(), _v$20 = layout().padX, _v$21 = mcpColors().bg, _v$22 = hoverOn("mcp"), _v$23 = guardUp(onMcpChipClick), _v$24 = layout().mcpLabel.length, _v$25 = mcpColors().fg, _v$26 = props.activeTab() === "mcp" ? TextAttributes.BOLD : TextAttributes.NONE, _v$27 = layout().dotSlotWidth, _v$28 = mcpDotColor() ?? props.theme().text.muted, _v$29 = layout().minSpacerWidth, _v$30 = props.theme().text.muted, _v$31 = refreshHoverBg(), _v$32 = hoverOn("refresh"), _v$33 = guardUp(props.onRefresh), _v$34 = refreshFg(), _v$35 = gearHoverBg(), _v$36 = hoverOn("gear"), _v$37 = guardUp(props.onOpenManage), _v$38 = gearHoverFg();
+      var _v$17 = guardUp(props.onToggleCollapsed), _v$18 = normalColor(), _v$19 = mcpBadgeWidth(), _v$20 = layout().padX, _v$21 = mcpColors().bg, _v$22 = hoverOn("mcp"), _v$23 = guardUp(onMcpChipClick), _v$24 = layout().mcpLabel.length, _v$25 = mcpColors().fg, _v$26 = props.activeTab() === "mcp" ? TextAttributes.BOLD : TextAttributes.NONE, _v$27 = layout().minSpacerWidth, _v$28 = props.theme().text.muted, _v$29 = refreshHoverBg(), _v$30 = hoverOn("refresh"), _v$31 = guardUp(props.onRefresh), _v$32 = refreshFg(), _v$33 = gearHoverBg(), _v$34 = hoverOn("gear"), _v$35 = guardUp(props.onOpenManage), _v$36 = gearHoverFg();
       _v$17 !== _p$.e && (_p$.e = _$setProp4(_el$3, "onMouseUp", _v$17, _p$.e));
       _v$18 !== _p$.t && (_p$.t = _$setProp4(_el$4, "fg", _v$18, _p$.t));
       _v$19 !== _p$.a && (_p$.a = _$setProp4(_el$5, "width", _v$19, _p$.a));
@@ -1431,18 +1403,16 @@ function SkillsMcpBar(props) {
       _v$24 !== _p$.h && (_p$.h = _$setProp4(_el$9, "width", _v$24, _p$.h));
       _v$25 !== _p$.r && (_p$.r = _$setProp4(_el$9, "fg", _v$25, _p$.r));
       _v$26 !== _p$.d && (_p$.d = _$setProp4(_el$9, "attributes", _v$26, _p$.d));
-      _v$27 !== _p$.l && (_p$.l = _$setProp4(_el$20, "width", _v$27, _p$.l));
-      _v$28 !== _p$.u && (_p$.u = _$setProp4(_el$20, "fg", _v$28, _p$.u));
-      _v$29 !== _p$.c && (_p$.c = _$setProp4(_el$21, "minWidth", _v$29, _p$.c));
-      _v$30 !== _p$.w && (_p$.w = _$setProp4(_el$22, "fg", _v$30, _p$.w));
-      _v$31 !== _p$.m && (_p$.m = _$setProp4(_el$24, "backgroundColor", _v$31, _p$.m));
-      _v$32 !== _p$.f && (_p$.f = _$setProp4(_el$24, "onMouseMove", _v$32, _p$.f));
-      _v$33 !== _p$.y && (_p$.y = _$setProp4(_el$24, "onMouseUp", _v$33, _p$.y));
-      _v$34 !== _p$.g && (_p$.g = _$setProp4(_el$25, "fg", _v$34, _p$.g));
-      _v$35 !== _p$.p && (_p$.p = _$setProp4(_el$26, "backgroundColor", _v$35, _p$.p));
-      _v$36 !== _p$.b && (_p$.b = _$setProp4(_el$26, "onMouseMove", _v$36, _p$.b));
-      _v$37 !== _p$.T && (_p$.T = _$setProp4(_el$26, "onMouseUp", _v$37, _p$.T));
-      _v$38 !== _p$.A && (_p$.A = _$setProp4(_el$27, "fg", _v$38, _p$.A));
+      _v$27 !== _p$.l && (_p$.l = _$setProp4(_el$20, "minWidth", _v$27, _p$.l));
+      _v$28 !== _p$.u && (_p$.u = _$setProp4(_el$21, "fg", _v$28, _p$.u));
+      _v$29 !== _p$.c && (_p$.c = _$setProp4(_el$23, "backgroundColor", _v$29, _p$.c));
+      _v$30 !== _p$.w && (_p$.w = _$setProp4(_el$23, "onMouseMove", _v$30, _p$.w));
+      _v$31 !== _p$.m && (_p$.m = _$setProp4(_el$23, "onMouseUp", _v$31, _p$.m));
+      _v$32 !== _p$.f && (_p$.f = _$setProp4(_el$24, "fg", _v$32, _p$.f));
+      _v$33 !== _p$.y && (_p$.y = _$setProp4(_el$25, "backgroundColor", _v$33, _p$.y));
+      _v$34 !== _p$.g && (_p$.g = _$setProp4(_el$25, "onMouseMove", _v$34, _p$.g));
+      _v$35 !== _p$.p && (_p$.p = _$setProp4(_el$25, "onMouseUp", _v$35, _p$.p));
+      _v$36 !== _p$.b && (_p$.b = _$setProp4(_el$26, "fg", _v$36, _p$.b));
       return _p$;
     }, {
       e: undefined,
@@ -1464,9 +1434,7 @@ function SkillsMcpBar(props) {
       y: undefined,
       g: undefined,
       p: undefined,
-      b: undefined,
-      T: undefined,
-      A: undefined
+      b: undefined
     });
     return _el$;
   })();
@@ -1542,8 +1510,168 @@ function migrateStoredSettings(raw) {
   };
 }
 
+// src/mcp-data.ts
+var ACTIVE_TOOL_STATUSES = new Set(["running", "streaming", "pending"]);
+var SETTLED_TOOL_STATUSES = new Set(["completed", "error", "failed"]);
+var CODE_MODE_TOOL_NAME = "execute";
+function isMcpErrorStatus(status) {
+  return status === "failed" || status === "needs_auth";
+}
+function prioritizeMcpErrors(servers) {
+  const errors = [];
+  const rest = [];
+  for (const server of servers) {
+    if (isMcpErrorStatus(server.status?.status))
+      errors.push(server);
+    else
+      rest.push(server);
+  }
+  return [...errors, ...rest];
+}
+function mcpToolServerName(name, serverNames = []) {
+  if (typeof name !== "string" || name.length === 0)
+    return;
+  if (name.startsWith("mcp__")) {
+    const parts = name.split("__");
+    if (parts[0] === "mcp" && parts[1] && parts[2])
+      return parts[1];
+  }
+  let matched;
+  for (const server of serverNames) {
+    if (!server || !name.startsWith(`${server}_`) || name.length === server.length + 1)
+      continue;
+    if (matched === undefined || server.length > matched.length)
+      matched = server;
+  }
+  return matched;
+}
+function codeModeMcpServerName(tool, serverNames) {
+  if (typeof tool !== "string" || tool.length === 0)
+    return;
+  let matched;
+  for (const server of serverNames) {
+    if (!server || !tool.startsWith(`${server}.`) || tool.length === server.length + 1)
+      continue;
+    if (matched === undefined || server.length > matched.length)
+      matched = server;
+  }
+  return matched;
+}
+function collectCodeModeMcpServers(metadata, parentStatus, active, serverNames, servers) {
+  if (!metadata || typeof metadata !== "object")
+    return;
+  const toolCalls = metadata.toolCalls;
+  if (!Array.isArray(toolCalls))
+    return;
+  for (const entry of toolCalls) {
+    if (!entry || typeof entry !== "object")
+      continue;
+    const call = entry;
+    const server = codeModeMcpServerName(call.tool, serverNames);
+    if (!server)
+      continue;
+    const status = typeof call.status === "string" && call.status.length > 0 ? call.status : parentStatus;
+    if (!status)
+      continue;
+    const matches2 = active ? ACTIVE_TOOL_STATUSES.has(status) : SETTLED_TOOL_STATUSES.has(status);
+    if (!matches2)
+      continue;
+    servers.set(server, (servers.get(server) ?? 0) + 1);
+  }
+}
+var SUBAGENT_TOOL_NAMES = new Set(["subagent", "task"]);
+var SUBAGENT_SESSION_ID_TEXT = /\bsessionID\s*[:=]\s*["']?(ses_[A-Za-z0-9_-]+)/g;
+function collectMcpServers(messages, active, serverNames) {
+  const servers = new Map;
+  const names = [...new Set(serverNames.filter((name) => typeof name === "string" && name.length > 0))].sort((a, b) => b.length - a.length);
+  for (const message of messages) {
+    const m = message;
+    if (m?.type === "compaction" && m.status === "completed") {
+      servers.clear();
+      continue;
+    }
+    if (m?.type !== "assistant" || !Array.isArray(m.content))
+      continue;
+    for (const entry of m.content) {
+      const part = entry;
+      if (part?.type !== "tool" || !part.state)
+        continue;
+      const status = typeof part.state.status === "string" ? part.state.status : undefined;
+      if (part.name === CODE_MODE_TOOL_NAME) {
+        collectCodeModeMcpServers(part.state.metadata, status, active, names, servers);
+        continue;
+      }
+      if (!status)
+        continue;
+      const matches2 = active ? ACTIVE_TOOL_STATUSES.has(status) : SETTLED_TOOL_STATUSES.has(status);
+      if (!matches2)
+        continue;
+      const server = mcpToolServerName(part.name, names);
+      if (server)
+        servers.set(server, (servers.get(server) ?? 0) + 1);
+    }
+  }
+  return servers;
+}
+function extractInvokingMcpCallCounts(messages, serverNames = []) {
+  return collectMcpServers(messages, true, serverNames);
+}
+function extractUsedMcpCallCounts(messages, serverNames = []) {
+  return collectMcpServers(messages, false, serverNames);
+}
+function aggregateMcpCallCounts(countsBySession) {
+  const total = new Map;
+  for (const counts of countsBySession) {
+    if (!counts)
+      continue;
+    const entries = counts instanceof Map ? counts.entries() : counts;
+    for (const [server, count] of entries) {
+      if (typeof server !== "string" || !server || typeof count !== "number" || !(count > 0))
+        continue;
+      total.set(server, (total.get(server) ?? 0) + count);
+    }
+  }
+  return total;
+}
+function extractSubagentSessionIDs(messages) {
+  const sessionIDs = new Set;
+  if (!Array.isArray(messages))
+    return sessionIDs;
+  for (const message of messages) {
+    const m = message;
+    if (!Array.isArray(m?.content))
+      continue;
+    for (const entry of m.content) {
+      const part = entry;
+      if (part?.type !== "tool" || !part.state)
+        continue;
+      if (typeof part.name !== "string" || !SUBAGENT_TOOL_NAMES.has(part.name.toLowerCase()))
+        continue;
+      const metadata = part.state.metadata;
+      if (metadata && typeof metadata === "object") {
+        const sessionID = metadata.sessionID;
+        if (typeof sessionID === "string" && sessionID.trim().length > 0)
+          sessionIDs.add(sessionID.trim());
+      }
+      const content = part.state.content;
+      if (!Array.isArray(content))
+        continue;
+      for (const item of content) {
+        const text = typeof item === "string" ? item : item?.text;
+        if (typeof text !== "string")
+          continue;
+        for (const match of text.matchAll(SUBAGENT_SESSION_ID_TEXT)) {
+          if (match[1])
+            sessionIDs.add(match[1]);
+        }
+      }
+    }
+  }
+  return sessionIDs;
+}
+
 // src/version.ts
-var PLUGIN_VERSION_LABEL = "v1.1.1";
+var PLUGIN_VERSION_LABEL = "v1.1.2";
 
 // src/components/skills-dialog.tsx
 var OPTIONS = [{
@@ -1874,7 +2002,7 @@ function SkillsDialog(props) {
     return props.servers().filter((server) => (filters.mcpStatus === "all" || server.status.status === filters.mcpStatus) && (nameQuery.length === 0 || server.name.toLowerCase().includes(nameQuery)));
   });
   const activeMcpCount = () => props.servers().filter((server) => server.status.status === "connected").length;
-  const errorMcpCount = () => props.servers().filter((server) => server.status.status === "failed" || server.status.status === "needs_auth").length;
+  const errorMcpCount = () => props.servers().filter((server) => isMcpErrorStatus(server.status.status)).length;
   const mcpMeta = () => `${activeMcpCount()} active \xB7 ${errorMcpCount()} errors \xB7 ${visibleServers().length}/${props.servers().length} servers`;
   const currentMcpIndex = () => Math.max(0, Math.min(visibleServers().length, mcpIndex()));
   const moveMcp = (delta) => setMcpIndex(Math.max(0, Math.min(visibleServers().length, currentMcpIndex() + delta)));
@@ -4213,152 +4341,6 @@ async function trashLocalSkill(opts) {
   }
 }
 
-// src/mcp-data.ts
-var ACTIVE_TOOL_STATUSES = new Set(["running", "streaming", "pending"]);
-var SETTLED_TOOL_STATUSES = new Set(["completed", "error", "failed"]);
-var CODE_MODE_TOOL_NAME = "execute";
-function mcpToolServerName(name, serverNames = []) {
-  if (typeof name !== "string" || name.length === 0)
-    return;
-  if (name.startsWith("mcp__")) {
-    const parts = name.split("__");
-    if (parts[0] === "mcp" && parts[1] && parts[2])
-      return parts[1];
-  }
-  let matched;
-  for (const server of serverNames) {
-    if (!server || !name.startsWith(`${server}_`) || name.length === server.length + 1)
-      continue;
-    if (matched === undefined || server.length > matched.length)
-      matched = server;
-  }
-  return matched;
-}
-function codeModeMcpServerName(tool, serverNames) {
-  if (typeof tool !== "string" || tool.length === 0)
-    return;
-  let matched;
-  for (const server of serverNames) {
-    if (!server || !tool.startsWith(`${server}.`) || tool.length === server.length + 1)
-      continue;
-    if (matched === undefined || server.length > matched.length)
-      matched = server;
-  }
-  return matched;
-}
-function collectCodeModeMcpServers(metadata, parentStatus, active, serverNames, servers) {
-  if (!metadata || typeof metadata !== "object")
-    return;
-  const toolCalls = metadata.toolCalls;
-  if (!Array.isArray(toolCalls))
-    return;
-  for (const entry of toolCalls) {
-    if (!entry || typeof entry !== "object")
-      continue;
-    const call = entry;
-    const server = codeModeMcpServerName(call.tool, serverNames);
-    if (!server)
-      continue;
-    const status = typeof call.status === "string" && call.status.length > 0 ? call.status : parentStatus;
-    if (!status)
-      continue;
-    const matches2 = active ? ACTIVE_TOOL_STATUSES.has(status) : SETTLED_TOOL_STATUSES.has(status);
-    if (!matches2)
-      continue;
-    servers.set(server, (servers.get(server) ?? 0) + 1);
-  }
-}
-var SUBAGENT_TOOL_NAMES = new Set(["subagent", "task"]);
-var SUBAGENT_SESSION_ID_TEXT = /\bsessionID\s*[:=]\s*["']?(ses_[A-Za-z0-9_-]+)/g;
-function collectMcpServers(messages, active, serverNames) {
-  const servers = new Map;
-  const names = [...new Set(serverNames.filter((name) => typeof name === "string" && name.length > 0))].sort((a, b) => b.length - a.length);
-  for (const message of messages) {
-    const m = message;
-    if (m?.type === "compaction" && m.status === "completed") {
-      servers.clear();
-      continue;
-    }
-    if (m?.type !== "assistant" || !Array.isArray(m.content))
-      continue;
-    for (const entry of m.content) {
-      const part = entry;
-      if (part?.type !== "tool" || !part.state)
-        continue;
-      const status = typeof part.state.status === "string" ? part.state.status : undefined;
-      if (part.name === CODE_MODE_TOOL_NAME) {
-        collectCodeModeMcpServers(part.state.metadata, status, active, names, servers);
-        continue;
-      }
-      if (!status)
-        continue;
-      const matches2 = active ? ACTIVE_TOOL_STATUSES.has(status) : SETTLED_TOOL_STATUSES.has(status);
-      if (!matches2)
-        continue;
-      const server = mcpToolServerName(part.name, names);
-      if (server)
-        servers.set(server, (servers.get(server) ?? 0) + 1);
-    }
-  }
-  return servers;
-}
-function extractInvokingMcpCallCounts(messages, serverNames = []) {
-  return collectMcpServers(messages, true, serverNames);
-}
-function extractUsedMcpCallCounts(messages, serverNames = []) {
-  return collectMcpServers(messages, false, serverNames);
-}
-function aggregateMcpCallCounts(countsBySession) {
-  const total = new Map;
-  for (const counts of countsBySession) {
-    if (!counts)
-      continue;
-    const entries = counts instanceof Map ? counts.entries() : counts;
-    for (const [server, count] of entries) {
-      if (typeof server !== "string" || !server || typeof count !== "number" || !(count > 0))
-        continue;
-      total.set(server, (total.get(server) ?? 0) + count);
-    }
-  }
-  return total;
-}
-function extractSubagentSessionIDs(messages) {
-  const sessionIDs = new Set;
-  if (!Array.isArray(messages))
-    return sessionIDs;
-  for (const message of messages) {
-    const m = message;
-    if (!Array.isArray(m?.content))
-      continue;
-    for (const entry of m.content) {
-      const part = entry;
-      if (part?.type !== "tool" || !part.state)
-        continue;
-      if (typeof part.name !== "string" || !SUBAGENT_TOOL_NAMES.has(part.name.toLowerCase()))
-        continue;
-      const metadata = part.state.metadata;
-      if (metadata && typeof metadata === "object") {
-        const sessionID = metadata.sessionID;
-        if (typeof sessionID === "string" && sessionID.trim().length > 0)
-          sessionIDs.add(sessionID.trim());
-      }
-      const content = part.state.content;
-      if (!Array.isArray(content))
-        continue;
-      for (const item of content) {
-        const text = typeof item === "string" ? item : item?.text;
-        if (typeof text !== "string")
-          continue;
-        for (const match of text.matchAll(SUBAGENT_SESSION_ID_TEXT)) {
-          if (match[1])
-            sessionIDs.add(match[1]);
-        }
-      }
-    }
-  }
-  return sessionIDs;
-}
-
 // src/tui.tsx
 var EMPTY_LOADED_SKILLS = new Set;
 var EMPTY_INVOKING_SKILLS = new Set;
@@ -5289,8 +5271,33 @@ var tui_default = definePlugin({
       ctx.data.location.skill.invalidate(location);
       clearFileSamples(location);
       mcpServer?.invalidate?.(location);
+      const refreshMcp = async () => {
+        await mcpServer?.sync?.(location);
+        const servers = mcpServer?.list?.(location) ?? [];
+        const failed = servers.filter((server) => server.status.status === "failed");
+        const client = ctx.client;
+        if (failed.length === 0 || typeof client?.mcp?.connect !== "function")
+          return;
+        const results = await Promise.allSettled(failed.map((server) => client.mcp.connect({
+          server: server.name,
+          location: {
+            directory: location.directory
+          }
+        })));
+        mcpServer?.invalidate?.(location);
+        await mcpServer?.sync?.(location);
+        const failures = [];
+        for (const [index, result] of results.entries()) {
+          if (result.status !== "rejected")
+            continue;
+          const reason = result.reason instanceof Error ? result.reason.message : String(result.reason);
+          failures.push(`Failed to reconnect MCP server ${failed[index].name}: ${reason}`);
+        }
+        if (failures.length > 0)
+          throw new Error(failures.join("; "));
+      };
       try {
-        const [mcpResult, skillResult] = await Promise.allSettled([mcpServer?.sync ? mcpServer.sync(location) : Promise.resolve(), refreshSkills(location)]);
+        const [mcpResult, skillResult] = await Promise.allSettled([refreshMcp(), refreshSkills(location)]);
         if (disposed)
           return;
         const failures = [];
@@ -5713,7 +5720,7 @@ var tui_default = definePlugin({
         initialPage,
         settings,
         onChange: changeSettings,
-        servers: () => ctx.data.location.mcp?.server?.list(location) ?? [],
+        servers: () => prioritizeMcpErrors(ctx.data.location.mcp?.server?.list(location) ?? []),
         filters: () => ui.filters ?? DEFAULT_MANAGER_FILTERS,
         onChangeFilters: (update) => mutateUI((draft) => {
           draft.filters = {
@@ -5799,7 +5806,7 @@ var tui_default = definePlugin({
           });
         });
         const panel = createMemo4(() => skillsView(input.sessionID, settings().scope, loadedBySession().get(input.sessionID) ?? EMPTY_LOADED_SKILLS));
-        const mcpServers = createMemo4(() => ctx.data.location.mcp?.server?.list(session()?.location) ?? []);
+        const mcpServers = createMemo4(() => prioritizeMcpErrors(ctx.data.location.mcp?.server?.list(session()?.location) ?? []));
         const slotLocation = () => session()?.location ?? ctx.location ?? ctx.data.location.default();
         createEffect4(() => {
           const messages = ctx.data.session.message.list(input.sessionID);

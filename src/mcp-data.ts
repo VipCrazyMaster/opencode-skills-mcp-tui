@@ -2,6 +2,26 @@ const ACTIVE_TOOL_STATUSES = new Set(["running", "streaming", "pending"])
 const SETTLED_TOOL_STATUSES = new Set(["completed", "error", "failed"])
 const CODE_MODE_TOOL_NAME = "execute"
 
+/** MCP server statuses that need user attention (failed or authentication required). */
+export function isMcpErrorStatus(status: string | undefined): boolean {
+  return status === "failed" || status === "needs_auth"
+}
+
+/**
+ * Stable partition: error servers (failed/needs_auth) are pinned first while
+ * keeping their original relative order, followed by all other servers in
+ * their original order. Never mutates the input array.
+ */
+export function prioritizeMcpErrors<T extends { status?: { status?: string } }>(servers: readonly T[]): T[] {
+  const errors: T[] = []
+  const rest: T[] = []
+  for (const server of servers) {
+    if (isMcpErrorStatus(server.status?.status)) errors.push(server)
+    else rest.push(server)
+  }
+  return [...errors, ...rest]
+}
+
 /**
  * Resolve a tool part name to an MCP server name.
  * Real sessions use the flattened `<serverName>_<toolName>` form, matched

@@ -6,7 +6,9 @@ import {
   extractSubagentSessionIDs,
   extractUsedMcpCallCounts,
   extractUsedMcpServers,
+  isMcpErrorStatus,
   mcpToolServerName,
+  prioritizeMcpErrors,
 } from "../src/mcp-data"
 
 const realServers = ["ide_index", "ide_debugger", "pycharm", "websearch", "tts"]
@@ -326,4 +328,38 @@ test("per-session MCP counts aggregate independently across compaction boundarie
   expect(naive.get("pycharm")).toBe(1)
   expect(naive.get("websearch")).toBe(1)
   expect(extractInvokingMcpCallCounts(sessions.flat(), realServers).has("ide_index")).toBe(false)
+})
+
+test("isMcpErrorStatus treats failed and needs_auth as errors and all other statuses as non-errors", () => {
+  expect(isMcpErrorStatus("failed")).toBe(true)
+  expect(isMcpErrorStatus("needs_auth")).toBe(true)
+  for (const status of ["connected", "disabled", "pending", "", undefined]) {
+    expect(isMcpErrorStatus(status)).toBe(false)
+  }
+})
+
+test("prioritizeMcpErrors stably pins failed/needs_auth first and restores original order after recovery", () => {
+  const servers = [
+    { name: "alpha", status: { status: "connected" } },
+    { name: "ide_debugger", status: { status: "failed", error: "boom" } },
+    { name: "gamma", status: { status: "connected" } },
+    { name: "auth", status: { status: "needs_auth", error: "login" } },
+    { name: "delta", status: { status: "disabled" } },
+    { name: "epsilon", status: { status: "pending" } },
+    { name: "bare" },
+  ]
+  const before = servers.map((server) => server.name)
+  const pinned = prioritizeMcpErrors(servers)
+  expect(pinned.map((server) => server.name)).toEqual([
+    "ide_debugger", "auth", "alpha", "gamma", "delta", "epsilon", "bare",
+  ])
+  // Stable partition: inputs are untouched and a new array is returned.
+  expect(servers.map((server) => server.name)).toEqual(before)
+  expect(pinned).not.toBe(servers)
+
+  const recovered = servers.map((server) => server.status?.status === "failed" || server.status?.status === "needs_auth"
+    ? { ...server, status: { status: "connected" } }
+    : server)
+  expect(prioritizeMcpErrors(recovered).map((server) => server.name)).toEqual(before)
+  expect(prioritizeMcpErrors([])).toEqual([])
 })

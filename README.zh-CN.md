@@ -26,29 +26,28 @@
 - **单一折叠栏**：MCP 与 SKILL 合并为一个 `SkillsMcpBar`，只在 `sidebar.content` 挂载一次（`prepend`）。默认**收起**（`▶`），默认激活 **`MCP`** 标签。
 - **按终端本地记忆**：折叠状态与当前标签保存在插件的本地 `prefs` memory（`ctx.storage.memory("prefs")`）中，热重载保留，但按终端独立、不在 TUI 实例间同步。旧版持久化的 **`mcpView` 键已不再读写**；磁盘上残留的旧 `mcpView` 值无害，回滚到旧版插件时旧版仍能找到自己的值。
 - **单行彩色胶囊徽章标题栏**：
-  - 单行排版：`▼`/`▶` 折叠开关、紫色 **MCP** 胶囊徽章（标准 Unicode 图标 `⧉`，`U+29C9`，叠加方块；右侧带小号数量胶囊）、空白间隔（无分隔符字符）、绿色 **SKILL** 胶囊徽章（标准 Unicode 图标 `❖`，`U+2756`，四菱形组合；同样带数量胶囊）、MCP 状态点槽、弹性空白、muted **`│`** 竖线分隔、**`↻`** 刷新按钮与右对齐的 **`⚙`** 齿轮。标题栏只有一行高；徽章没有外边框，下方也不绘制任何内容——无论选中还是未选中，每个徽章都自带彩色底纹。
+  - 单行排版：`▼`/`▶` 折叠开关、紫色 **MCP** 胶囊徽章（标准 Unicode 图标 `⧉`，`U+29C9`，叠加方块；右侧带小号数量胶囊）、空白间隔（无分隔符字符）、绿色 **SKILL** 胶囊徽章（标准 Unicode 图标 `❖`，`U+2756`，四菱形组合；同样带数量胶囊）、弹性空白、muted **`│`** 竖线分隔、**`↻`** 刷新按钮与右对齐的 **`⚙`** 齿轮。标题栏只有一行高；徽章没有外边框，下方也不绘制任何内容——无论选中还是未选中，每个徽章都自带彩色底纹。
   - 徽章文字标签就是 `MCP` / `SKILL`；数量以纯数字显示在标签右侧的小胶囊里（例如 `10`、`84`），不再用括号。当前激活徽章的文字加粗。`MCP` 数量为已配置 MCP 服务器总数（0 个服务器显示 `0`）。`SKILL` 数量为当前 **Display scope** 在 SKILL 标签下列出的全部条目数（包含折叠在 `more` 行后的行），不是仅当前可见行数（0 条显示 `0`；`Show sidebar` 为 `off` 时不渲染整个 SKILL 徽章）。
   - **MCP 徽章（紫色系）**：**选中**（当前标签）使用高亮实底 `selectedBg = theme.hue.accent[200]`，hover 用 `mixRgba(selectedBg, theme.hue.accent[300], 0.25)`，高对比前景 `pickContrastColor(selectedBg, [theme.background.base, theme.text.base, theme.hue.accent[900]])`，数量胶囊背景 `mixRgba(selectedBg, theme.hue.accent[600], 0.32)`、前景 `pickContrastColor(countBg, [theme.background.base, theme.text.base, theme.hue.accent[900], theme.hue.accent[100]])`，标签**加粗**。**未选中**使用暗底 `unselectedBg = mixRgba(theme.background.base, theme.hue.accent[400], 0.30)`，hover 用 `mixRgba(unselectedBg, theme.hue.accent[400], 0.20)`，原始前景 `pickContrastColor(unselectedBg, [theme.hue.accent[200], theme.hue.accent[800], theme.hue.accent[900]])` 与 `unselectedBg` 按 0.35 混合降权（仅 65% 可见度；hover 为 0.15），数量胶囊背景 `mixRgba(hovered ? hoverBg : unselectedBg, theme.hue.accent[600], 0.35)`、前景沿用同一降权色，标签不加粗。图标 `⧉`（`U+29C9`，叠加方块；标准 Unicode，无需 Nerd Font）始终加粗并使用同一前景色。
   - **SKILL 徽章（绿色系）**：**选中**（当前标签）使用高亮实底 `selectedBg = green`（`theme.text.feedback.success.base`），hover 用 `mixRgba(selectedBg, theme.text.base, 0.15)`，高对比前景 `pickContrastColor(selectedBg, [theme.background.base, theme.text.base])`，数量胶囊背景 `mixRgba(selectedBg, theme.background.base, 0.32)`、前景 `pickContrastColor(countBg, [theme.background.base, theme.text.base])`，标签**加粗**。**未选中**使用暗底 `unselectedBg = mixRgba(theme.background.base, green, 0.26)`，hover 用 `mixRgba(unselectedBg, green, 0.20)`，原始前景 `pickContrastColor(unselectedBg, [green, mixRgba(green, theme.text.base, 0.55)])` 与 `unselectedBg` 按 0.35 混合降权（仅 65% 可见度；hover 为 0.15），数量胶囊背景 `mixRgba(hovered ? hoverBg : unselectedBg, green, 0.35)`、前景沿用同一降权色，标签不加粗。图标 `❖`（`U+2756`，四菱形组合；标准 Unicode，无需 Nerd Font）始终加粗并使用同一前景色。
   - 高亮实底始终跟随 `activeTab`：点击任一徽章会选中该标签（高亮移到新激活的标签、原标签变暗）；点击已激活的徽章保持选中且不会折叠侧边栏；hover 只轻微调整背景/前景，不改变选中身份。
-  - **状态点**：0 个服务器时，或至少配置了一个服务器且全部 `connected` 时，槽位留空（仅为空格占位，不显示 `•`）；任一服务器 `failed` → 红色（`feedback.error.base`）；否则任一 `needs_auth` → 黄色（`feedback.warning.base`）；否则任一 `disabled`/`pending` → muted（优先级 `failed` → `needs_auth` → `disabled`/`pending`）。槽宽保持不变，齿轮位置不移动。标题栏不新增 `Connected` 文字。
   - **`⚙`** 齿轮为 muted、固定 2 列宽并右对齐；hover 背景 `background.raised.base`、前景 `text.base`。
-  - **刷新按钮**：齿轮前依次是 muted 的 1 列 `│` 竖线（`U+2502`）和 2 列宽的 `↻` 刷新按钮（`U+21BB`，字符右对齐）；二者均为标准 Unicode，实测 1 列宽，无需特殊字体。竖线无点击行为，鼠标移入会清除标签 hover。刷新按钮默认 `text.muted`，hover 用 `text.base` / `background.raised.base`；刷新进行中 `↻` 会替换为共用的 100ms braille 旋转帧（`SPINNER_FRAMES`，每帧 1 列宽，前景保持 muted），并保证至少 400ms 可见反馈，刷新结束后恢复 `↻`。点击刷新会对当前 location 执行 MCP 状态 `invalidate` + `sync`，并 invalidate + 重新扫描技能（`skill.invalidate` + `refreshSkills`，内部同时 sync skill 与 agent）；刷新期间重复点击被忽略，成功静默，失败显示错误 toast `Failed to refresh MCP and skills: …`。
+  - **刷新按钮**：齿轮前依次是 muted 的 1 列 `│` 竖线（`U+2502`）和 2 列宽的 `↻` 刷新按钮（`U+21BB`，字符右对齐）；二者均为标准 Unicode，实测 1 列宽，无需特殊字体。竖线无点击行为，鼠标移入会清除标签 hover。刷新按钮默认 `text.muted`，hover 用 `text.base` / `background.raised.base`；刷新进行中 `↻` 会替换为共用的 100ms braille 旋转帧（`SPINNER_FRAMES`，每帧 1 列宽，前景保持 muted），并保证至少 400ms 可见反馈，刷新结束后恢复 `↻`。点击刷新会对当前 location 执行 MCP 状态 `invalidate` + `sync`，自动通过宿主 MCP `connect` 接口重连 `failed` 的 MCP 服务器并再次同步 MCP 状态以呈现最新结果（`needs_auth` 与 `disabled` 不会自动连接），同时 invalidate + 重新扫描技能（`skill.invalidate` + `refreshSkills`，内部同时 sync skill 与 agent）；刷新期间重复点击被忽略，成功静默，重连后仍为 `failed` 的服务器保留 `Error` 状态，任何刷新或重连失败都会显示错误 toast `Failed to refresh MCP and skills: …`。
 - **徽章内边距与宽度**：每个徽章只有**左侧 padding**（`padX`）；数量胶囊贴齐徽章右边缘，胶囊自身右侧 1 格 padding 构成徽章尾部，不再有额外外层右 padding。两个标题栏图标（`⧉` `U+29C9`、`❖` `U+2756`）均为标准 Unicode（无需 Nerd Font），在 OpenTUI 渲染器中实测均为 1 列宽；标题栏还固定预留 1 列 `│` 竖线与 2 列 `↻` 刷新按钮（均为标准 Unicode，字符 1 列宽）。按实测标题栏宽度（扣除栏右侧 1 列 padding 后的 header 宽度）确定性降级，取第一个能放下的档位：
   | 档位 | 排版 | 徽章间隔 | 自然宽度说明 |
   | --- | --- | --- | --- |
-  | `wide` | 图标 + 标签 + 数量胶囊（`⧉ MCP 8`、`❖ SKILL 12`） | 2 列空白 | 2 位计数在宽度 36 放得下（3 位 38） |
-  | `medium` | 图标 + 标签 + 数量胶囊 | 1 列空白 | 2 位计数在宽度 35 放得下（3 位 37） |
-  | `compact` | 标签 + 数量胶囊（去掉图标） | 1 列空白 | 2 位计数在宽度 31 放得下（3 位 33） |
-  | `minimal` | 仅标签（去掉图标与数量） | 1 列空白 | 宽度 21 放得下 |
-  | 兜底 | 仅标签 | 无 | 仅在不足 21 列时使用：标签无 padding、状态点槽 1 列、最小空白为 0 |
+  | `wide` | 图标 + 标签 + 数量胶囊（`⧉ MCP 8`、`❖ SKILL 12`） | 2 列空白 | 2 位计数在宽度 34 放得下（3 位 36） |
+  | `medium` | 图标 + 标签 + 数量胶囊 | 1 列空白 | 2 位计数在宽度 33 放得下（3 位 35） |
+  | `compact` | 标签 + 数量胶囊（去掉图标） | 1 列空白 | 2 位计数在宽度 29 放得下（3 位 31） |
+  | `minimal` | 仅标签（去掉图标与数量） | 1 列空白 | 宽度 19 放得下 |
+  | 兜底 | 仅标签 | 无 | 仅在不足 19 列时使用：标签无 padding、最小空白为 0 |
 
-  `Show sidebar = off` 时去掉 SKILL 徽章与间隔：2 位 MCP 计数下 wide 自然宽 21、compact 为 19。
+  `Show sidebar = off` 时去掉 SKILL 徽章与间隔：2 位 MCP 计数下 wide 自然宽 19、compact 为 17。
 - **展开间距**：展开时标题栏与下方 MCP/SKILL 列表第一行之间留 1 行空白间隙；收起时仍只有单行标题栏，不会多出空行。
 - **鼠标行为**：
   - 点击任一徽章（`MCP` / `SKILL`）→ 选中该标签**并展开**侧边栏；点击已激活的徽章保持选中与展开，绝不会折叠。
   - 折叠/展开只由 `▼`/`▶` 按钮（或 `Toggle MCP & Skills sidebar` 命令）触发。
-  - 点击**刷新**按钮 → 刷新当前 location 的 MCP 状态并重新扫描技能（见上）；hover 有高亮，竖线无动作。
+  - 点击**刷新**按钮 → 刷新当前 location 的 MCP 状态（自动重连 `failed` 服务器）并重新扫描技能（见上）；hover 有高亮，竖线无动作。
   - 点击**齿轮** → 在当前标签页打开 `MCP & Skills` 管理弹窗；齿轮本身绝不会直接 dispatch `mcp.list`。
 - **`Show sidebar = off`**：不渲染 SKILL 徽章（及其间隔），并强制激活 `MCP`；MCP 徽章与齿轮保留。管理弹窗不受影响——四页（含 Filter）与 SKILL 管理页始终可达（见下文「设置」一节）。
 - **0 个 MCP 服务器**：MCP 徽章的数量胶囊显示 `0`；展开 MCP 标签显示空态 `No MCP servers configured`。齿轮与弹窗内的原版 MCP 入口仍可用。
@@ -56,6 +55,7 @@
 ### MCP 标签
 
 - 列出当前会话位置配置的所有 MCP 服务器及其实时状态。
+- **错误服务器置顶**：`failed` 或 `needs_auth` 的服务器按原相对顺序排在最前，其余服务器按原顺序排在后面；错误消失后该服务器回到原来的位置。
 - **调用中**：某个 MCP 服务器有工具调用正在运行/流式输出/等待时，圆点显示为绿色点阵旋转动画。
 - **已用过**：本会话调用过该服务器后，圆点变为**蓝色 `•`**（`#60a5fa`，与空闲圆点同字形）；**点击 MCP 名称/行消除已用标记**，恢复白色圆点。
 - **状态颜色与文案**：
@@ -119,7 +119,7 @@
 | SKILL 导入表单 | `tab`/`shift+tab`（或 `↑`/`↓`）循环 `path → scope → Import → Cancel`；`←`/`→` 在路径字段中移动文本光标（该字段下 modal `left`/`right` 已禁用）、在 Scope 行切换 `Project`/`User`、在按钮间切换 `Import`/`Cancel`；`enter` 在 path/scope 上提交（路径为空则显示红字错误并回到 path）、在 Import 上提交、在 Cancel 上返回。提示：`tab field · ←/→ change scope · enter import · esc back` |
 | Filter | `↑`/`↓`、`home`/`end` 选择行（`MCP status`、`MCP name`、`SKILL source`、`SKILL name`、`Clear filters`）；`←`/`→` 或 `enter` 循环枚举值；`enter`/点击进入文本编辑或清空。编辑态：输入即筛选、`enter` 提交、`esc` 取消，其它 modal 键禁用。提示：`tab next page · ↑/↓ select · ←/→ / enter change · esc close` / 编辑态 `type to filter · enter done · esc cancel` |
 
-- **MCP 页**：meta 行 `{active} active · {errors} errors · {visible}/{total} servers`（errors 统计 `failed` + `needs_auth`；`visible` 为筛选后的条数）；每个可见服务器一行（含状态文字），末尾是 `Open native MCP management` 行。`enter`/点击 `failed` 或 `disabled` 服务器调用宿主 MCP `connect` 重试；`enter`/点击原生行执行上述严格顺序的 `clearSelection → dialog.clear → dispatch("mcp.list")`。0 个匹配服务器时原生行仍可选中；筛选后为空时在其上方显示 muted 文本 `No MCP servers match current filters`。
+- **MCP 页**：meta 行 `{active} active · {errors} errors · {visible}/{total} servers`（errors 统计 `failed` + `needs_auth`；`visible` 为筛选后的条数）；每个可见服务器一行（含状态文字；错误服务器按原相对顺序置顶，其余按原顺序排列），末尾是 `Open native MCP management` 行。`enter`/点击 `failed` 或 `disabled` 服务器调用宿主 MCP `connect` 重试；`enter`/点击原生行执行上述严格顺序的 `clearSelection → dialog.clear → dispatch("mcp.list")`。0 个匹配服务器时原生行仍可选中；筛选后为空时在其上方显示 muted 文本 `No MCP servers match current filters`。
 - **SKILL 页**：顶部 muted 单行 meta 行 `N skills · proj N · user N · plug N · core N · ext N`，显示已安装/注册技能总数与各来源分类数量（五个分类即使为 0 也都显示；统计基于完整注册集合，不随 Filter 变化）。当 Filter 使可见列表变少时，前缀改为 `visible/total skills · …`，各分类数量仍为完整集合统计；未减少时保持 `N skills · …`。该行在窄宽度下截断、不折行。`proj`/`user` 仍为本地可管理、`plug`/`core`/`ext` 只读（由每行 4 列来源标签与详情页体现）；列表每行的 SKILL.md 正文大小估算列保留。
   - **列表**：当前位置注册且通过 Filter 页筛选的技能（完整 `registered` 集合，已加载但已移除的幽灵条目不会出现），每行是标题、4 列来源标签与 `~N` SKILL.md 正文大小估算（宿主提供的 content 正文 UTF-8 字节 / 4 向上取整；不含 frontmatter；content 为空显示 `~0`）；末尾为 `+ Import skill from local directory…`。筛选后为空时在导入行上方显示 muted 文本 `No skills match current filters`；详情与移入确认仍按 ID 在完整技能集合中查找目标。
   - **详情**：`name`、`source`（完整标签：`project` / `user` / `plugin` / `builtin` / `external`）、`path`、`tokens: ~N (list entry estimate)`、`model-visible: yes|no`。可删行（本地 `project`/`user` 直接一级子目录）显示 `Move to trash` 与 `Back`；只读行显示 `Read-only skill · only local proj/user skills can be moved to trash`，只有 `Back`。
@@ -238,7 +238,7 @@ bun run compile   # 仅修改 src 后需要
 
 **设置持久化**：设置（包括 `visibleSkills`，允许整数范围 `5`–`15`，默认 `10`；缺失/非法/旧记录自动归一为 `10`）跨会话和重启保存，并在本地 TUI 实例间同步；折叠状态与当前标签按终端独立（本地 `prefs` memory）。
 
-**版本号**：Settings 页在设置列表下方以右对齐的 muted 行（`manager-dialog.version`）显示插件版本 `v1.1.1`；它不是可选设置行，其它管理页不显示。发版时请同步更新 `src/version.ts` 与 `package.json` 的 `version`。
+**版本号**：Settings 页在设置列表下方以右对齐的 muted 行（`manager-dialog.version`）显示插件版本 `v1.1.2`；它不是可选设置行，其它管理页不显示。发版时请同步更新 `src/version.ts` 与 `package.json` 的 `version`。
 
 ## 🧰 导入与删除技能
 
@@ -308,7 +308,6 @@ bun run compile   # 仅修改 src 后需要
 | SKILL 数量胶囊背景 | 选中：`mixRgba(selectedBg, theme.background.base, 0.32)`，前景 `pickContrastColor(countBg, [theme.background.base, theme.text.base])`；未选中：`mixRgba(hovered ? hoverBg : unselectedBg, green, 0.35)`，前景沿用未选中降权色 |
 | 徽章间隔 | 徽章之间的空白（无分隔符字符） |
 | 徽章行 | 单行高；选中与未选中徽章都带各自彩色胶囊底纹，无外边框，下方不绘制内容 |
-| 状态点 | 0 个服务器或至少配置了一个服务器且全部 `connected` 时留空（空格占位，不显示 `•`）；任一 `failed` 红色（`feedback.error.base`）；任一 `needs_auth` 黄色（`feedback.warning.base`）；任一 `disabled`/`pending` muted；槽宽保留使齿轮不移动 |
 | 竖线 `│` | `text.muted`（无点击行为） |
 | 刷新 `↻` | `text.muted`；hover 为 `text.base`，背景 `background.raised.base`；刷新中保持 muted |
 | 齿轮 `⚙` | `text.muted`；hover 为 `text.base`，背景 `background.raised.base` |
@@ -352,7 +351,7 @@ bun run compile   # 仅修改 src 后需要
 
 - **压缩后重置**：OpenCode 的上下文压缩（`/compact`）是有损的，不保证压缩后继续遵循技能指令。压缩成功会重置技能的加载标记（以及蓝色已用标记），重新成功加载才再次高亮。`loaded` 统计会话开始或最近一次成功压缩后加载成功的不同技能数，不是调用次数；未加载不代表上下文中已没有技能文本。
 - **预览**：优先读取本地可读的 `SKILL.md`，否则展示宿主注册正文；内容可能不同于模型输入。Ctrl+点击渲染后的 HTTP(S) 链接可在浏览器打开。预览弹窗展示完整的 `stats:` 行（`list entry` / `load cost` / `total cost`），打开时会按需采样技能文件；管理弹窗的 SKILL 列表显示 SKILL.md 正文大小估算（`~N`，UTF-8 字节 / 4），静态清单估算（`~N`）保留在详情页。侧边栏本身不显示 token 估算，侧边栏列表也从不采样文件。
-- **MCP 重连**：`failed` 或 `disabled` 服务器的状态文字可点击重连，管理弹窗的 MCP 页也提供同样的重试。重连调用 OpenCode 的 MCP `connect` 接口，因此超时与重试行为跟随你的 OpenCode 配置（例如该服务器的 `timeout.startup`）。`needs_auth` 不会由本插件自动授权，请使用 `/mcps` 或对应认证流程。`disabled` 可能来自手动断开或配置禁用；点击后由宿主尝试连接。
+- **MCP 重连**：`failed` 或 `disabled` 服务器的状态文字可点击重连，管理弹窗的 MCP 页也提供同样的重试。重连调用 OpenCode 的 MCP `connect` 接口，因此超时与重试行为跟随你的 OpenCode 配置（例如该服务器的 `timeout.startup`）。`needs_auth` 不会由本插件自动授权，请使用 `/mcps` 或对应认证流程。`disabled` 可能来自手动断开或配置禁用；点击后由宿主尝试连接。标题栏刷新按钮也会自动重连 `failed` 的服务器（`needs_auth` 与 `disabled` 不会被自动重连）。
 - **MCP 配置**：插件从不修改 MCP 配置、不处理认证凭据；搜索、错误详情与切换/连接/断开/登录都交给原版 MCP 弹窗。
 - **无数据收集**：本插件纯本地运行，无遥测、无网络请求，不内置任何 MCP／技能配置。展示内容均来自当前 OpenCode 会话的宿主数据（以及你主动导入或移入回收的本地目录）。
 - **回滚**：磁盘上的 `mcpView` 未被删除，回滚到旧版本后其原有折叠状态仍可用；本版本写入的 `settingsVersion: 2` 与 `token: "listing"` 会被旧版本忽略/接受。`.skill-trash` 中的技能从未被物理删除。
@@ -373,7 +372,7 @@ opencode-skills-mcp-tui/
 │   ├── mcp-data.ts                  # MCP 服务器名匹配与工具调用提取
 │   ├── open-link.ts                 # Ctrl+点击打开链接
 │   └── components/
-│       ├── skills-mcp-bar.tsx       # 合并折叠栏、标题宽度档位、状态点、齿轮
+│       ├── skills-mcp-bar.tsx       # 合并折叠栏、标题宽度档位、齿轮
 │       ├── skills-panel.tsx         # SKILL 标签内容：行、更多/收起
 │       ├── mcp-panel.tsx            # MCP 标签内容与状态操作
 │       ├── skills-dialog.tsx        # MCP & Skills 管理弹窗（MCP / SKILL / Filter / Settings 四页）

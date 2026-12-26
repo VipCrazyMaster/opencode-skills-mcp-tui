@@ -27,6 +27,7 @@ import {
   extractInvokingMcpCallCounts,
   extractSubagentSessionIDs,
   extractUsedMcpCallCounts,
+  prioritizeMcpErrors,
 } from "./mcp-data"
 import {
   backfillLoadedSkills,
@@ -856,9 +857,29 @@ export default definePlugin({
       ctx.data.location.skill.invalidate(location)
       clearFileSamples(location)
       mcpServer?.invalidate?.(location)
+      const refreshMcp = async () => {
+        await mcpServer?.sync?.(location)
+        const servers = mcpServer?.list?.(location) ?? []
+        const failed = servers.filter((server) => server.status.status === "failed")
+        const client = ctx.client
+        if (failed.length === 0 || typeof client?.mcp?.connect !== "function") return
+        const results = await Promise.allSettled(failed.map((server) =>
+          client.mcp.connect({ server: server.name, location: { directory: location.directory } })))
+        // connect may update host server state synchronously or via events; sync
+        // again even when some reconnects failed so the UI sees the latest state.
+        mcpServer?.invalidate?.(location)
+        await mcpServer?.sync?.(location)
+        const failures: string[] = []
+        for (const [index, result] of results.entries()) {
+          if (result.status !== "rejected") continue
+          const reason = result.reason instanceof Error ? result.reason.message : String(result.reason)
+          failures.push(`Failed to reconnect MCP server ${failed[index].name}: ${reason}`)
+        }
+        if (failures.length > 0) throw new Error(failures.join("; "))
+      }
       try {
         const [mcpResult, skillResult] = await Promise.allSettled([
-          mcpServer?.sync ? mcpServer.sync(location) : Promise.resolve(),
+          refreshMcp(),
           refreshSkills(location),
         ])
         if (disposed) return
@@ -1259,7 +1280,7 @@ export default definePlugin({
           initialPage={initialPage}
           settings={settings}
           onChange={changeSettings}
-          servers={() => ctx.data.location.mcp?.server?.list(location) ?? []}
+          servers={() => prioritizeMcpErrors(ctx.data.location.mcp?.server?.list(location) ?? [])}
           filters={() => ui.filters ?? DEFAULT_MANAGER_FILTERS}
           onChangeFilters={(update) => mutateUI((draft) => {
             draft.filters = { ...(draft.filters ?? DEFAULT_MANAGER_FILTERS), ...update }
@@ -1336,7 +1357,7 @@ export default definePlugin({
           void refreshSkills({ directory: location.directory, workspaceID: location.workspaceID })
         })
         const panel = createMemo(() => skillsView(input.sessionID, settings().scope, loadedBySession().get(input.sessionID) ?? EMPTY_LOADED_SKILLS))
-        const mcpServers = createMemo(() => ctx.data.location.mcp?.server?.list(session()?.location) ?? [])
+        const mcpServers = createMemo(() => prioritizeMcpErrors(ctx.data.location.mcp?.server?.list(session()?.location) ?? []))
         const slotLocation = (): LocationRef => session()?.location ?? ctx.location ?? ctx.data.location.default()
 
         // Slot renders run once, untracked. Effects follow its reactive Session

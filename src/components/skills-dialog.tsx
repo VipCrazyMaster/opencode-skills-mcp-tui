@@ -15,6 +15,7 @@ import { DEFAULT_MANAGER_FILTERS } from "../sidebar-types"
 import type { DialogPage, ManagerFilters, McpStatusFilter, SkillAdminRow, SkillSourceFilter } from "../sidebar-types"
 import { VISIBLE_SKILL_VALUES } from "../settings-migrate"
 import { countSkillSources, sourceFullLabel, sourceShortLabel } from "../skill-source"
+import { isMcpErrorStatus } from "../mcp-data"
 import { PLUGIN_VERSION_LABEL } from "../version"
 
 export type { SkillAdminRow } from "../sidebar-types"
@@ -297,8 +298,7 @@ export function SkillsDialog(props: SkillsDialogProps) {
       && (nameQuery.length === 0 || server.name.toLowerCase().includes(nameQuery)))
   })
   const activeMcpCount = () => props.servers().filter((server) => server.status.status === "connected").length
-  const errorMcpCount = () => props.servers().filter((server) =>
-    server.status.status === "failed" || server.status.status === "needs_auth").length
+  const errorMcpCount = () => props.servers().filter((server) => isMcpErrorStatus(server.status.status)).length
   const mcpMeta = () => `${activeMcpCount()} active · ${errorMcpCount()} errors · ${visibleServers().length}/${props.servers().length} servers`
   const currentMcpIndex = () => Math.max(0, Math.min(visibleServers().length, mcpIndex()))
   const moveMcp = (delta: number) => setMcpIndex(Math.max(0, Math.min(visibleServers().length, currentMcpIndex() + delta)))

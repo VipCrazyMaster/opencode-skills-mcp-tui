@@ -5146,10 +5146,10 @@ test("production defaults start collapsed on MCP with a single-line header and p
 })
 
 test("computeHeaderLayout selects deterministic tiers and natural widths", () => {
-  // Two-digit counts (10, 12), left padding only + divider/refresh (+3): wide 36, medium 35, compact 31, minimal 21, fallback 16.
-  const wide2 = computeHeaderLayout({ width: 36, switchOn: true, mcpCount: 10, skillCount: 12 })
+  // Two-digit counts (10, 12), left padding only + spacer + divider/refresh (+5): wide 34, medium 33, compact 29, minimal 19, fallback 15.
+  const wide2 = computeHeaderLayout({ width: 34, switchOn: true, mcpCount: 10, skillCount: 12 })
   expect(wide2.tier).toBe("wide")
-  expect(wide2.naturalWidth).toBe(36)
+  expect(wide2.naturalWidth).toBe(34)
   expect(wide2.padX).toBe(1)
   expect(wide2.showIcon).toBe(true)
   expect(wide2.showCount).toBe(true)
@@ -5162,70 +5162,69 @@ test("computeHeaderLayout selects deterministic tiers and natural widths", () =>
   expect(wide2.dividerWidth).toBe(1)
   expect(wide2.refreshWidth).toBe(2)
 
-  const medium2 = computeHeaderLayout({ width: 35, switchOn: true, mcpCount: 10, skillCount: 12 })
+  const medium2 = computeHeaderLayout({ width: 33, switchOn: true, mcpCount: 10, skillCount: 12 })
   expect(medium2.tier).toBe("medium")
-  expect(medium2.naturalWidth).toBe(35)
+  expect(medium2.naturalWidth).toBe(33)
   expect(medium2.showIcon).toBe(true)
   expect(medium2.showCount).toBe(true)
   expect(medium2.sepWidth).toBe(1)
 
-  const compact2 = computeHeaderLayout({ width: 31, switchOn: true, mcpCount: 10, skillCount: 12 })
+  const compact2 = computeHeaderLayout({ width: 29, switchOn: true, mcpCount: 10, skillCount: 12 })
   expect(compact2.tier).toBe("compact")
-  expect(compact2.naturalWidth).toBe(31)
+  expect(compact2.naturalWidth).toBe(29)
   expect(compact2.showIcon).toBe(false)
   expect(compact2.showCount).toBe(true)
   expect(compact2.sepWidth).toBe(1)
 
-  const minimal = computeHeaderLayout({ width: 21, switchOn: true, mcpCount: 10, skillCount: 12 })
+  const minimal = computeHeaderLayout({ width: 19, switchOn: true, mcpCount: 10, skillCount: 12 })
   expect(minimal.tier).toBe("minimal")
-  expect(minimal.naturalWidth).toBe(21)
+  expect(minimal.naturalWidth).toBe(19)
   expect(minimal.showIcon).toBe(false)
   expect(minimal.showCount).toBe(false)
 
-  const fallback = computeHeaderLayout({ width: 20, switchOn: true, mcpCount: 10, skillCount: 12 })
+  const fallback = computeHeaderLayout({ width: 18, switchOn: true, mcpCount: 10, skillCount: 12 })
   expect(fallback.tier).toBe("minimal")
   expect(fallback.padX).toBe(0)
   expect(fallback.sepWidth).toBe(0)
   expect(fallback.showIcon).toBe(false)
   expect(fallback.showCount).toBe(false)
-  expect(fallback.dotSlotWidth).toBe(1)
   expect(fallback.minSpacerWidth).toBe(0)
-  expect(fallback.naturalWidth).toBe(16)
+  expect(fallback.naturalWidth).toBe(15)
 
-  // Three-digit counts: wide 38, medium 37, compact 33.
-  const wide3 = computeHeaderLayout({ width: 38, switchOn: true, mcpCount: 123, skillCount: 123 })
+  // Three-digit counts: wide 36, medium 35, compact 31.
+  const wide3 = computeHeaderLayout({ width: 36, switchOn: true, mcpCount: 123, skillCount: 123 })
   expect(wide3.tier).toBe("wide")
-  expect(wide3.naturalWidth).toBe(38)
+  expect(wide3.naturalWidth).toBe(36)
   expect(wide3.mcpCount).toBe("123")
   expect(wide3.skillCount).toBe("123")
-  const medium3 = computeHeaderLayout({ width: 37, switchOn: true, mcpCount: 123, skillCount: 123 })
+  const medium3 = computeHeaderLayout({ width: 35, switchOn: true, mcpCount: 123, skillCount: 123 })
   expect(medium3.tier).toBe("medium")
-  expect(medium3.naturalWidth).toBe(37)
-  const compact3 = computeHeaderLayout({ width: 33, switchOn: true, mcpCount: 123, skillCount: 123 })
+  expect(medium3.naturalWidth).toBe(35)
+  const compact3 = computeHeaderLayout({ width: 31, switchOn: true, mcpCount: 123, skillCount: 123 })
   expect(compact3.tier).toBe("compact")
-  expect(compact3.naturalWidth).toBe(33)
+  expect(compact3.naturalWidth).toBe(31)
 
-  // 31 columns picks compact for two-digit counts (31 <= 31); 30 falls to minimal (21).
-  expect(computeHeaderLayout({ width: 31, switchOn: true, mcpCount: 99, skillCount: 99 }).tier).toBe("compact")
-  expect(computeHeaderLayout({ width: 30, switchOn: true, mcpCount: 99, skillCount: 99 }).tier).toBe("minimal")
+  // 29 columns picks compact for two-digit counts (29 <= 29); 28 falls to minimal (19).
+  expect(computeHeaderLayout({ width: 29, switchOn: true, mcpCount: 99, skillCount: 99 }).tier).toBe("compact")
+  expect(computeHeaderLayout({ width: 28, switchOn: true, mcpCount: 99, skillCount: 99 }).tier).toBe("minimal")
 
-  // switch=off drops the SKILL badge and separator: wide natural = 2 + 11 + 2 + 1 + 1 + 2 + 2 = 21.
-  const noSkill = computeHeaderLayout({ width: 21, switchOn: false, mcpCount: 10, skillCount: 12 })
+  // switch=off drops the SKILL badge and separator: wide natural = 2 + 11 + 1 + 1 + 2 + 2 = 19.
+  const noSkill = computeHeaderLayout({ width: 19, switchOn: false, mcpCount: 10, skillCount: 12 })
   expect(noSkill.showSkillTab).toBe(false)
   expect(noSkill.sepWidth).toBe(0)
-  expect(noSkill.naturalWidth).toBe(21)
+  expect(noSkill.naturalWidth).toBe(19)
   expect(noSkill.tier).toBe("wide")
-  const noSkillCompact = computeHeaderLayout({ width: 19, switchOn: false, mcpCount: 10, skillCount: 12 })
+  const noSkillCompact = computeHeaderLayout({ width: 17, switchOn: false, mcpCount: 10, skillCount: 12 })
   expect(noSkillCompact.tier).toBe("compact")
-  expect(noSkillCompact.naturalWidth).toBe(19)
+  expect(noSkillCompact.naturalWidth).toBe(17)
   expect(noSkillCompact.sepWidth).toBe(0)
 })
 
-test("merged header geometry matches computeHeaderLayout at 37/36/32/22/21 columns and keeps the gear fixed when status changes", async () => {
+test("merged header geometry matches computeHeaderLayout at 35/34/30/20/19 columns and keeps the gear fixed when status changes", async () => {
   const connectedServers = () => Array.from({ length: 10 }, (_, index) => ({
     name: `server-${index}`, status: { status: "connected" },
   }))
-  for (const width of [37, 36, 32, 22, 21]) {
+  for (const width of [35, 34, 30, 20, 19]) {
     const [servers, setServers] = createSignal(connectedServers())
     const context = makeContext({
       mcpServers: () => servers(),
@@ -5237,8 +5236,8 @@ test("merged header geometry matches computeHeaderLayout at 37/36/32/22/21 colum
       const header = nodeOf(view, "mcp-skill-bar.header")
       const layout = computeHeaderLayout({ width: header.width, switchOn: true, mcpCount: 10, skillCount: 12 })
       if (layout.showCount) await view.waitForFrame((frame) => frame.includes("MCP  10") && frame.includes("SKILL  12"))
-      expect(layout.tier).toBe(width === 37 ? "wide" : width === 36 ? "medium" : width === 32 ? "compact" : "minimal")
-      expect(layout.naturalWidth).toBe(width === 37 ? 36 : width === 36 ? 35 : width === 32 ? 31 : width === 22 ? 21 : 16)
+      expect(layout.tier).toBe(width === 35 ? "wide" : width === 34 ? "medium" : width === 30 ? "compact" : "minimal")
+      expect(layout.naturalWidth).toBe(width === 35 ? 34 : width === 34 ? 33 : width === 30 ? 29 : width === 20 ? 19 : 15)
       expect(header.height).toBe(1)
       const line0 = () => view.captureCharFrame().split("\n")[header.y]
 
@@ -5294,80 +5293,67 @@ test("merged header geometry matches computeHeaderLayout at 37/36/32/22/21 colum
       expect(view.renderer.root.findDescendantById("mcp-skill-bar.tab-mcp.strip")).toBeUndefined()
       expect(view.renderer.root.findDescendantById("mcp-skill-bar.tab-skill.strip")).toBeUndefined()
       expect(line0()).not.toContain("(")
-      for (const id of ["mcp-skill-bar.toggle", "mcp-skill-bar.tab-mcp", "mcp-skill-bar.tab-skill", "mcp-skill-bar.status-dot", "mcp-skill-bar.manage"]) {
+      for (const id of ["mcp-skill-bar.toggle", "mcp-skill-bar.tab-mcp", "mcp-skill-bar.tab-skill", "mcp-skill-bar.manage"]) {
         expect(nodeOf(view, id).y).toBe(header.y)
         expect(nodeOf(view, id).height).toBe(1)
       }
       const manage = nodeOf(view, "mcp-skill-bar.manage")
       expect(manage.x + manage.width).toBe(header.x + header.width)
       const gearX = manage.x
-      // All-connected servers leave the status-dot slot blank without any Connected label.
-      const dotNode = nodeOf(view, "mcp-skill-bar.status-dot")
-      expect(dotNode.width).toBe(layout.dotSlotWidth)
-      expect(cell(view, "mcp-skill-bar.status-dot")).toBe("")
-      expect(sliceColumns(line0(), dotNode.x, dotNode.width).trim()).toBe("")
+      // The header has no status-dot node and never draws an MCP bullet.
+      expect(view.renderer.root.findDescendantById("mcp-skill-bar.status-dot")).toBeUndefined()
       expect(line0()).not.toContain("•")
       expect(line0()).not.toContain("Connected")
       setServers([
         ...connectedServers().slice(1),
         { name: "server-bad", status: { status: "failed", error: "boom" } },
       ])
-      await waitUntil(view, () => {
-        const spans = view.captureSpans().lines[header.y].spans
-        return spans.some((span) => span.text.includes("•") && span.fg.equals(context.theme.text.feedback.error.base))
-      })
+      await clickNode(view, "mcp-skill-bar.tab-mcp")
+      await view.waitForFrame((frame) => frame.includes("server-bad") && frame.includes("Error"))
       expect(nodeOf(view, "mcp-skill-bar.manage").x).toBe(gearX)
-      expect(nodeOf(view, "mcp-skill-bar.status-dot").width).toBe(layout.dotSlotWidth)
-      expect(cell(view, "mcp-skill-bar.status-dot")).toBe("•")
+      expect(view.renderer.root.findDescendantById("mcp-skill-bar.status-dot")).toBeUndefined()
+      expect(line0()).not.toContain("•")
+      expect(view.captureSpans().lines[header.y].spans.some((span) => span.text.includes("•"))).toBe(false)
     }, { width, height: 16 })
   }
 })
 
-test("status dot stays blank for zero or all-connected servers and keeps failed/needs_auth/disabled/pending colors", async () => {
-  const [servers, setServers] = createSignal<any[]>([])
+test("header omits the status dot and MCP error servers pin on top until they recover", async () => {
+  const [rev, setRev] = createSignal(0)
+  const servers = [
+    { name: "alpha", status: { status: "connected" } },
+    { name: "ide_debugger", status: { status: "failed", error: "boom" } },
+    { name: "gamma", status: { status: "connected" } },
+    { name: "auth", status: { status: "needs_auth", error: "login" } },
+  ]
   const context = makeContext({
-    mcpServers: () => servers(),
-    skills: () => [{ id: "one", name: "One", description: "One" }],
-    prefs: { activeTab: "skill", collapsed: false },
+    mcpServers: () => { rev(); return [...servers] },
+    prefs: { activeTab: "mcp", collapsed: false },
   })
-  const muted = RGBA.fromHex("#8b949e")
-  context.theme.text.muted = muted
   await withPanel(context, async (view) => {
-    await view.waitForFrame((frame) => frame.includes("MCP  0") && frame.includes("SKILL  1"))
-    const header = nodeOf(view, "mcp-skill-bar.header")
-    const gearX = nodeOf(view, "mcp-skill-bar.manage").x
-    const dotSpan = () => view.captureSpans().lines[header.y].spans.find((span) => span.text.includes("•"))
-    const expectBlank = async () => {
-      await waitUntil(view, () => cell(view, "mcp-skill-bar.status-dot") === "" && dotSpan() === undefined)
-      const layout = computeHeaderLayout({ width: header.width, switchOn: true, mcpCount: servers().length, skillCount: 1 })
-      expect(nodeOf(view, "mcp-skill-bar.status-dot").width).toBe(layout.dotSlotWidth)
-      expect(view.captureCharFrame().split("\n")[header.y]).not.toContain("•")
-      expect(nodeOf(view, "mcp-skill-bar.manage").x).toBe(gearX)
-    }
-    const expectDot = async (color: RGBA) => {
-      await waitUntil(view, () => dotSpan()?.fg.equals(color) === true)
-      expect(cell(view, "mcp-skill-bar.status-dot")).toBe("•")
-      expect(nodeOf(view, "mcp-skill-bar.manage").x).toBe(gearX)
-    }
+    await view.waitForFrame((frame) => frame.includes("ide_debugger") && frame.includes("auth") && frame.includes("Error"))
+    const rowY = (name: string) => nodeOf(view, `mcp-panel.${name}`).y
+    const order = () => [...servers].map((server) => server.name).sort((a, b) => rowY(a) - rowY(b))
+    const headerLine = () => view.captureSpans().lines[nodeOf(view, "mcp-skill-bar.header").y].spans
+    expect(view.renderer.root.findDescendantById("mcp-skill-bar.status-dot")).toBeUndefined()
+    expect(headerLine().some((span) => span.text.includes("•"))).toBe(false)
+    // Errors (failed + needs_auth) pin first in their original relative order, then the rest in original order.
+    expect(order()).toEqual(["ide_debugger", "auth", "alpha", "gamma"])
+    expect(rowY("ide_debugger")).toBeLessThan(rowY("alpha"))
+    expect(rowY("auth")).toBeLessThan(rowY("alpha"))
 
-    await expectBlank() // 0 servers
-    setServers([{ name: "alpha", status: { status: "connected" } }])
-    await expectBlank() // all connected
-    setServers([{ name: "alpha", status: { status: "connected" } }, { name: "beta", status: { status: "disabled" } }])
-    await expectDot(muted)
-    setServers([{ name: "alpha", status: { status: "connected" } }, { name: "beta", status: { status: "pending" } }])
-    await expectDot(muted)
-    setServers([{ name: "alpha", status: { status: "needs_auth", error: "login" } }])
-    await expectDot(context.theme.text.feedback.warning.base)
-    setServers([
-      { name: "alpha", status: { status: "connected" } },
-      { name: "beta", status: { status: "failed", error: "boom" } },
-      { name: "gamma", status: { status: "needs_auth", error: "login" } },
-    ])
-    await expectDot(context.theme.text.feedback.error.base)
-    setServers([{ name: "alpha", status: { status: "connected" } }])
-    await expectBlank()
-  }, { width: 60, height: 12 })
+    // Once the errors clear, each server returns to its original position.
+    servers[1] = { ...servers[1], status: { status: "connected" } }
+    servers[3] = { ...servers[3], status: { status: "connected" } }
+    setRev(1)
+    await waitUntil(view, () => !view.captureCharFrame().includes("Error") && !view.captureCharFrame().includes("Sign in"))
+    expect(order()).toEqual(["alpha", "ide_debugger", "gamma", "auth"])
+    for (const name of ["alpha", "ide_debugger", "gamma", "auth"]) {
+      expect(cell(view, `mcp-panel.${name}.status`)).toBe("Connected")
+    }
+    expect(view.renderer.root.findDescendantById("mcp-skill-bar.status-dot")).toBeUndefined()
+    expect(headerLine().some((span) => span.text.includes("•"))).toBe(false)
+  }, { width: 60, height: 14 })
 })
 
 test("MCP purple and SKILL green badge colors, hover mixing, bold selection and gear hover follow theme tokens", async () => {
@@ -6567,6 +6553,135 @@ test("refresh button cycles the braille spinner while refreshing for the minimum
   }, { width: 60, height: 16 })
 })
 
+test("refresh reconnects failed MCP servers, re-syncs state and restores their original row position", async () => {
+  const [rev, setRev] = createSignal(0)
+  const servers: any[] = [
+    { name: "alpha", status: { status: "connected" } },
+    { name: "beta", status: { status: "failed", error: "boom" } },
+    { name: "gamma", status: { status: "connected" } },
+  ]
+  const calls: any[] = []
+  const invalidates: any[] = []
+  const syncs: any[] = []
+  const toasts: any[] = []
+  const context = makeContext({
+    skills: () => [{ id: "one", name: "One", description: "One" }],
+    mcpServers: () => { rev(); return [...servers] },
+    prefs: { activeTab: "mcp", collapsed: false },
+    mcpServerInvalidate: (location) => invalidates.push(location),
+    mcpServerSync: async (location) => { syncs.push(location) },
+    mcpConnect: async (input) => {
+      calls.push(input)
+      const index = servers.findIndex((server) => server.name === input.server)
+      if (index >= 0) servers[index] = { ...servers[index], status: { status: "connected" } }
+      setRev((value) => value + 1)
+    },
+    toastShow: (toast) => toasts.push(toast),
+  })
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes("beta") && frame.includes("Error") && frame.includes("MCP  3"))
+    const rowY = (name: string) => nodeOf(view, `mcp-panel.${name}`).y
+    expect(rowY("beta")).toBeLessThan(rowY("alpha"))
+    invalidates.length = 0
+    syncs.length = 0
+    toasts.length = 0
+    await clickNode(view, "mcp-skill-bar.refresh")
+    await waitUntil(view, () =>
+      calls.length === 1 && syncs.length === 2 && invalidates.length === 2
+      && rowY("alpha") < rowY("beta") && rowY("beta") < rowY("gamma"))
+    expect(calls).toEqual([{ server: "beta", location: { directory: process.cwd() } }])
+    expect(invalidates).toEqual([context.location, context.location])
+    expect(syncs).toEqual([context.location, context.location])
+    expect(toasts).toEqual([])
+    expect(view.captureCharFrame()).not.toContain("Error")
+    for (const name of ["alpha", "beta", "gamma"]) {
+      expect(cell(view, `mcp-panel.${name}.status`)).toBe("Connected")
+    }
+    expect(view.renderer.root.findDescendantById("mcp-skill-bar.status-dot")).toBeUndefined()
+    const header = nodeOf(view, "mcp-skill-bar.header")
+    expect(view.captureSpans().lines[header.y].spans.some((span) => span.text.includes("•"))).toBe(false)
+  }, { width: 60, height: 14 })
+})
+
+test("refresh reconnects only failed MCP servers and leaves needs_auth, disabled and connected servers untouched", async () => {
+  const servers = [
+    { name: "alpha", status: { status: "connected" } },
+    { name: "beta", status: { status: "failed", error: "boom" } },
+    { name: "gamma", status: { status: "needs_auth", error: "login" } },
+    { name: "delta", status: { status: "disabled" } },
+    { name: "epsilon", status: { status: "connected" } },
+  ]
+  const calls: any[] = []
+  const invalidates: any[] = []
+  const syncs: any[] = []
+  const context = makeContext({
+    skills: () => [{ id: "one", name: "One", description: "One" }],
+    mcpServers: () => [...servers],
+    prefs: { activeTab: "mcp", collapsed: false },
+    mcpServerInvalidate: (location) => invalidates.push(location),
+    mcpServerSync: async (location) => { syncs.push(location) },
+    mcpConnect: async (input) => { calls.push(input) },
+  })
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes("beta") && frame.includes("gamma") && frame.includes("MCP  5"))
+    invalidates.length = 0
+    syncs.length = 0
+    await clickNode(view, "mcp-skill-bar.refresh")
+    await waitUntil(view, () => calls.length === 1 && syncs.length === 2 && invalidates.length === 2)
+    expect(calls).toEqual([{ server: "beta", location: { directory: process.cwd() } }])
+    expect(invalidates).toEqual([context.location, context.location])
+    expect(syncs).toEqual([context.location, context.location])
+    expect(cell(view, "mcp-panel.beta.status")).toBe("Error")
+    expect(cell(view, "mcp-panel.gamma.status")).toBe("Sign in")
+    expect(cell(view, "mcp-panel.delta.status")).toBe("Disabled")
+    // Remaining errors stay pinned in original relative order; healthy/disabled keep original order.
+    const rowY = (name: string) => nodeOf(view, `mcp-panel.${name}`).y
+    expect(rowY("beta")).toBeLessThan(rowY("gamma"))
+    expect(rowY("gamma")).toBeLessThan(rowY("alpha"))
+    expect(rowY("alpha")).toBeLessThan(rowY("delta"))
+    expect(rowY("delta")).toBeLessThan(rowY("epsilon"))
+  }, { width: 60, height: 16 })
+})
+
+test("refresh reports a reconnect failure toast and keeps Error when the server remains failed", async () => {
+  const servers: any[] = [
+    { name: "beta", status: { status: "failed", error: "boom" } },
+    { name: "alpha", status: { status: "connected" } },
+  ]
+  const calls: any[] = []
+  const invalidates: any[] = []
+  const syncs: any[] = []
+  const toasts: any[] = []
+  const context = makeContext({
+    skills: () => [{ id: "one", name: "One", description: "One" }],
+    mcpServers: () => [...servers],
+    prefs: { activeTab: "mcp", collapsed: false },
+    mcpServerInvalidate: (location) => invalidates.push(location),
+    mcpServerSync: async (location) => { syncs.push(location) },
+    mcpConnect: async (input) => {
+      calls.push(input)
+      throw new Error("connect refused")
+    },
+    toastShow: (toast) => toasts.push(toast),
+  })
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes("beta") && frame.includes("Error"))
+    invalidates.length = 0
+    syncs.length = 0
+    await clickNode(view, "mcp-skill-bar.refresh")
+    await waitUntil(view, () => toasts.length === 1)
+    expect(calls).toEqual([{ server: "beta", location: { directory: process.cwd() } }])
+    expect(invalidates).toEqual([context.location, context.location])
+    expect(syncs).toEqual([context.location, context.location])
+    expect(toasts[0]).toMatchObject({ variant: "error", title: "MCP & Skills" })
+    expect(toasts[0].message).toContain("Failed to reconnect MCP server beta: connect refused")
+    expect(toasts[0].message).toContain("Failed to refresh MCP and skills:")
+    expect(cell(view, "mcp-panel.beta.status")).toBe("Error")
+    expect(nodeOf(view, "mcp-panel.beta").y).toBeLessThan(nodeOf(view, "mcp-panel.alpha").y)
+    expect(view.renderer.root.findDescendantById("mcp-skill-bar.status-dot")).toBeUndefined()
+  }, { width: 60, height: 12 })
+})
+
 test("manager dialog has four pages and tab cycles MCP, SKILL, Filter and Settings with Show sidebar on and off", async () => {
   const context = makeContext({ skills: () => [{ id: "one", name: "One", description: "One" }] })
   await withSider(context, async (view, host) => {
@@ -6892,10 +7007,10 @@ test("Settings page shows the plugin version row while other manager pages hide 
     host.open()
     await view.waitForFrame((frame) => frame.includes("Show sidebar") && frame.includes("Display scope"))
     const version = nodeOf(view, "manager-dialog.version")
-    expect(cell(view, "manager-dialog.version")).toBe("v1.1.1")
+    expect(cell(view, "manager-dialog.version")).toBe("v1.1.2")
     expect(version.height).toBe(1)
     expect(version.y).toBeLessThan(nodeOf(view, "manager-dialog.footer").y)
-    const versionSpan = view.captureSpans().lines[version.y].spans.find((span) => span.text.includes("v1.1.1"))!
+    const versionSpan = view.captureSpans().lines[version.y].spans.find((span) => span.text.includes("v1.1.2"))!
     expect(versionSpan.fg.equals(context.theme.text.muted)).toBe(true)
     for (const key of ["switch", "scope", "visibleSkills", "preview", "mention"]) {
       expect(nodeOf(view, `skills-sider.${key}`)).toBeDefined()
@@ -6905,7 +7020,7 @@ test("Settings page shows the plugin version row while other manager pages hide 
     for (let index = 0; index < 5; index++) view.mockInput.pressArrow("down")
     await view.waitForFrame((frame) => frame.includes("Show sidebar"))
     expect(nodeOf(view, "skills-sider.switch").backgroundColor.equals(context.theme.surface("dialog").background.action.primary.focused)).toBe(true)
-    expect(cell(view, "manager-dialog.version")).toBe("v1.1.1")
+    expect(cell(view, "manager-dialog.version")).toBe("v1.1.2")
 
     for (const page of ["mcp", "skill", "filter"] as const) {
       await clickNode(view, `manager-dialog.nav.${page}`)
@@ -6914,7 +7029,7 @@ test("Settings page shows the plugin version row while other manager pages hide 
     }
     await clickNode(view, "manager-dialog.nav.settings")
     await view.waitForFrame((frame) => frame.includes("Show sidebar") && frame.includes("Display scope"))
-    expect(cell(view, "manager-dialog.version")).toBe("v1.1.1")
+    expect(cell(view, "manager-dialog.version")).toBe("v1.1.2")
   })
 })
 
