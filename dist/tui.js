@@ -1758,7 +1758,7 @@ function extractSubagentSessionIDs(messages) {
 }
 
 // src/version.ts
-var PLUGIN_VERSION_LABEL = "v1.1.3";
+var PLUGIN_VERSION_LABEL = "v1.1.1";
 
 // src/components/skills-dialog.tsx
 var OPTIONS = [{

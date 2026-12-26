@@ -238,7 +238,7 @@ bun run compile   # 仅修改 src 后需要
 
 **设置持久化**：设置（包括 `visibleSkills`，允许整数范围 `5`–`15`，默认 `10`；缺失/非法/旧记录自动归一为 `10`）跨会话和重启保存，并在本地 TUI 实例间同步；折叠状态与当前标签按终端独立（本地 `prefs` memory）。
 
-**版本号**：Settings 页在设置列表下方以右对齐的 muted 行（`manager-dialog.version`）显示插件版本 `v1.1.3`；它不是可选设置行，其它管理页不显示。发版时请同步更新 `src/version.ts` 与 `package.json` 的 `version`。
+**版本号**：Settings 页在设置列表下方以右对齐的 muted 行（`manager-dialog.version`）显示插件版本 `v1.1.1`；它不是可选设置行，其它管理页不显示。发版时请同步更新 `src/version.ts` 与 `package.json` 的 `version`。
 
 ## 🧰 导入与删除技能
 

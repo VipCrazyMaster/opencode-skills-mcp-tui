@@ -238,7 +238,7 @@ Every scope keeps current-stage loaded IDs. Loaded and currently invoked skills 
 
 **Settings persistence**: settings (including `visibleSkills`, allowed integer range `5`–`15`, default `10`; missing/invalid/older records normalize to `10`) survive sessions and restarts and sync across local TUI instances. Collapse state and the active tab are per terminal (local `prefs` memory).
 
-**Version**: the Settings page shows the plugin version `v1.1.3` in a right-aligned muted row (`manager-dialog.version`) below the settings list; it is not a selectable setting row and other manager pages do not show it. Keep `src/version.ts` in sync with `package.json` `version` when releasing.
+**Version**: the Settings page shows the plugin version `v1.1.1` in a right-aligned muted row (`manager-dialog.version`) below the settings list; it is not a selectable setting row and other manager pages do not show it. Keep `src/version.ts` in sync with `package.json` `version` when releasing.
 
 ## 🧰 Importing and deleting skills
 
