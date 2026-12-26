@@ -5499,6 +5499,54 @@ test("MCP purple and SKILL green badge colors, hover mixing, bold selection and 
   }, { width: 60, height: 16 })
 })
 
+test("invoking MCP and SKILL badges breathe their header icons toward white instead of green", async () => {
+  const [messages, setMessages] = createSignal<any[]>([])
+  const green = RGBA.fromHex("#22c55e")
+  const context = makeContext({
+    skills: () => [{ id: "alpha", name: "Alpha", description: "Alpha" }],
+    mcpServers: () => [{ name: "srv", status: { status: "connected" } }],
+    messages,
+    prefs: { activeTab: "mcp", collapsed: false },
+  })
+  context.theme.text.feedback.success.base = green
+  await withPanel(context, async (view) => {
+    await view.waitForFrame((frame) => frame.includes("srv") && frame.includes("SKILL  1"))
+    const header = nodeOf(view, "mcp-skill-bar.header")
+    const iconFg = (icon: string) => {
+      const span = view.captureSpans().lines[header.y].spans.find((item) => item.text.includes(icon))
+      if (!span) throw new Error(`Missing icon: ${icon}`)
+      return span.fg
+    }
+    const mcpIconFg = () => iconFg("\u{29C9}")
+    const skillIconFg = () => iconFg("\u{2756}")
+    const distanceToWhite = (rgba: RGBA) => Math.max(1 - rgba.r, 1 - rgba.g, 1 - rgba.b)
+    // Base icon colors are visibly not white, so breathing toward white is observable.
+    const baseMcp = mcpIconFg()
+    const baseSkill = skillIconFg()
+    expect(distanceToWhite(baseMcp)).toBeGreaterThan(0.1)
+    expect(distanceToWhite(baseSkill)).toBeGreaterThan(0.1)
+
+    // Running MCP call: the MCP icon breathes to white (~700ms half period); SKILL stays at base.
+    setMessages([
+      { type: "user", text: "go" },
+      { type: "assistant", content: [{ type: "tool", name: "srv_ping", state: { status: "running" } }] },
+    ])
+    await waitUntil(view, () => distanceToWhite(mcpIconFg()) < 0.08, 2500)
+    expect(mcpIconFg().equals(green)).toBe(false)
+    expect(distanceToWhite(mcpIconFg())).toBeLessThan(distanceToWhite(baseMcp))
+    expect(skillIconFg().equals(baseSkill)).toBe(true)
+
+    // Running SKILL invocation: the SKILL icon breathes to white while MCP returns to its base color.
+    setMessages([
+      { type: "user", text: "go" },
+      { type: "assistant", content: [{ type: "tool", name: "skill", state: { status: "running", input: { id: "alpha" } } }] },
+    ])
+    await waitUntil(view, () => distanceToWhite(skillIconFg()) < 0.08 && mcpIconFg().equals(baseMcp), 2500)
+    expect(skillIconFg().equals(green)).toBe(false)
+    expect(distanceToWhite(skillIconFg())).toBeLessThan(distanceToWhite(baseSkill))
+  }, { width: 60, height: 16 })
+})
+
 test.each(["mcp", "skill"] as const)("activeTab %s renders the selected badge bright/bold and the other badge dimmed/non-bold", async (activeTab) => {
   const bgBase = RGBA.fromHex("#0d1117")
   const textBase = RGBA.fromHex("#e6edf3")
@@ -7007,10 +7055,10 @@ test("Settings page shows the plugin version row while other manager pages hide 
     host.open()
     await view.waitForFrame((frame) => frame.includes("Show sidebar") && frame.includes("Display scope"))
     const version = nodeOf(view, "manager-dialog.version")
-    expect(cell(view, "manager-dialog.version")).toBe("v1.1.2")
+    expect(cell(view, "manager-dialog.version")).toBe("v1.1.3")
     expect(version.height).toBe(1)
     expect(version.y).toBeLessThan(nodeOf(view, "manager-dialog.footer").y)
-    const versionSpan = view.captureSpans().lines[version.y].spans.find((span) => span.text.includes("v1.1.2"))!
+    const versionSpan = view.captureSpans().lines[version.y].spans.find((span) => span.text.includes("v1.1.3"))!
     expect(versionSpan.fg.equals(context.theme.text.muted)).toBe(true)
     for (const key of ["switch", "scope", "visibleSkills", "preview", "mention"]) {
       expect(nodeOf(view, `skills-sider.${key}`)).toBeDefined()
@@ -7020,7 +7068,7 @@ test("Settings page shows the plugin version row while other manager pages hide 
     for (let index = 0; index < 5; index++) view.mockInput.pressArrow("down")
     await view.waitForFrame((frame) => frame.includes("Show sidebar"))
     expect(nodeOf(view, "skills-sider.switch").backgroundColor.equals(context.theme.surface("dialog").background.action.primary.focused)).toBe(true)
-    expect(cell(view, "manager-dialog.version")).toBe("v1.1.2")
+    expect(cell(view, "manager-dialog.version")).toBe("v1.1.3")
 
     for (const page of ["mcp", "skill", "filter"] as const) {
       await clickNode(view, `manager-dialog.nav.${page}`)
@@ -7029,7 +7077,7 @@ test("Settings page shows the plugin version row while other manager pages hide 
     }
     await clickNode(view, "manager-dialog.nav.settings")
     await view.waitForFrame((frame) => frame.includes("Show sidebar") && frame.includes("Display scope"))
-    expect(cell(view, "manager-dialog.version")).toBe("v1.1.2")
+    expect(cell(view, "manager-dialog.version")).toBe("v1.1.3")
   })
 })
 

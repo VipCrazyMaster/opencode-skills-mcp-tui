@@ -10,6 +10,7 @@ import type { SkillDisplayMode, SkillSummary } from "../skill-data"
 import type { SidebarTab } from "../sidebar-types"
 import { mixRgba, pickContrastColor } from "../color-utils"
 import { SPINNER_FRAMES, SPINNER_INTERVAL_MS } from "./activity-spinner"
+import { useBreathingColor } from "./breathing"
 import { McpPanel } from "./mcp-panel"
 import { SkillsPanel } from "./skills-panel"
 
@@ -272,6 +273,14 @@ export function SkillsMcpBar(props: SkillsMcpBarProps) {
     return { bg, fg, countBg, countFg: fg }
   })
 
+  const mcpInvoking = createMemo(() => {
+    const s = props.invoking()
+    return s != null && s.size > 0
+  })
+  const mcpIconFg = useBreathingColor(mcpInvoking, () => mcpColors().fg, () => normalColor())
+  const skillInvoking = createMemo(() => props.invokingIDs().size > 0)
+  const skillIconFg = useBreathingColor(skillInvoking, () => skillColors().fg, () => normalColor())
+
   const refreshHover = () => hovered() === "refresh"
   const refreshHoverBg = (): RGBA | undefined => refreshHover() ? props.theme().background.raised.base : undefined
   const refreshFg = () => props.refreshing() ? props.theme().text.muted : refreshHover() ? props.theme().text.base : props.theme().text.muted
@@ -340,7 +349,7 @@ export function SkillsMcpBar(props: SkillsMcpBarProps) {
           onMouseUp={guardUp(onMcpChipClick)}
         >
           <Show when={layout().showIcon}>
-            <text height={1} width={1} flexShrink={0} wrapMode="none" fg={mcpColors().fg} attributes={TextAttributes.BOLD}>{MCP_ICON}</text>
+            <text height={1} width={1} flexShrink={0} wrapMode="none" fg={mcpIconFg()} attributes={TextAttributes.BOLD}>{MCP_ICON}</text>
             <box width={1} height={1} flexShrink={0} />
           </Show>
           <text
@@ -391,7 +400,7 @@ export function SkillsMcpBar(props: SkillsMcpBarProps) {
             onMouseUp={guardUp(onSkillChipClick)}
           >
             <Show when={layout().showIcon}>
-              <text height={1} width={1} flexShrink={0} wrapMode="none" fg={skillColors().fg} attributes={TextAttributes.BOLD}>{SKILL_ICON}</text>
+              <text height={1} width={1} flexShrink={0} wrapMode="none" fg={skillIconFg()} attributes={TextAttributes.BOLD}>{SKILL_ICON}</text>
               <box width={1} height={1} flexShrink={0} />
             </Show>
             <text

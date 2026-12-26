@@ -11,7 +11,7 @@ import { readFileSync } from "fs";
 import { homedir as homedir4 } from "os";
 import { basename as basename2, dirname as dirname3 } from "path";
 import { CliRenderEvents as CliRenderEvents2, CodeRenderable, InputRenderable, SyntaxStyle, TextAttributes as TextAttributes2, isRenderable } from "@opentui/core";
-import { createEffect as createEffect4, createMemo as createMemo4, createRoot, createSignal as createSignal4, onCleanup as onCleanup4 } from "solid-js";
+import { createEffect as createEffect5, createMemo as createMemo4, createRoot, createSignal as createSignal5, onCleanup as onCleanup5 } from "solid-js";
 import { useTerminalDimensions as useTerminalDimensions2, useRenderer } from "@opentui/solid";
 
 // src/components/skills-mcp-bar.tsx
@@ -23,7 +23,7 @@ import { insert as _$insert4 } from "@opentui/solid";
 import { memo as _$memo3 } from "@opentui/solid";
 import { setProp as _$setProp4 } from "@opentui/solid";
 import { createElement as _$createElement4 } from "@opentui/solid";
-import { Show as Show3, createEffect as createEffect2, createMemo as createMemo2, createSignal as createSignal2, onCleanup as onCleanup2 } from "solid-js";
+import { Show as Show3, createEffect as createEffect3, createMemo as createMemo2, createSignal as createSignal3, onCleanup as onCleanup3 } from "solid-js";
 import { TextAttributes } from "@opentui/core";
 
 // src/color-utils.ts
@@ -98,6 +98,46 @@ function ActivityIndicator(props) {
     _$effect((_$p) => _$setProp(_el$, "fg", props.active() ? props.color() : used() ? USED_COLOR : props.color(), _$p));
     return _el$;
   })();
+}
+
+// src/components/breathing.ts
+import { createEffect as createEffect2, createSignal as createSignal2, onCleanup as onCleanup2 } from "solid-js";
+import { RGBA as RGBA2 } from "@opentui/core";
+var BREATHING_PERIOD_MS = 1400;
+var BREATHING_INTERVAL_MS = 55;
+var toRgba = (color) => typeof color === "string" ? RGBA2.fromHex(color) : color;
+var nowMs = () => performance.now();
+function breathingWeight(elapsedMs) {
+  const phase = (elapsedMs % BREATHING_PERIOD_MS + BREATHING_PERIOD_MS) % BREATHING_PERIOD_MS;
+  return 0.5 - 0.5 * Math.cos(2 * Math.PI * phase / BREATHING_PERIOD_MS);
+}
+function mixRgb(base, highlight, weight) {
+  const inverse = 1 - weight;
+  return RGBA2.fromValues(base.r * inverse + highlight.r * weight, base.g * inverse + highlight.g * weight, base.b * inverse + highlight.b * weight, base.a);
+}
+function breathingColor(base, highlight, elapsedMs) {
+  return mixRgb(toRgba(base), toRgba(highlight), breathingWeight(elapsedMs));
+}
+function useBreathingColor(active, base, highlight) {
+  const [elapsed, setElapsed] = createSignal2(0);
+  createEffect2(() => {
+    if (!active()) {
+      setElapsed(0);
+      return;
+    }
+    setElapsed(0);
+    const started = nowMs();
+    const timer = setInterval(() => {
+      setElapsed(nowMs() - started);
+    }, BREATHING_INTERVAL_MS);
+    onCleanup2(() => clearInterval(timer));
+  });
+  return () => {
+    const baseColor = base();
+    if (!active())
+      return toRgba(baseColor);
+    return breathingColor(baseColor, highlight?.() ?? baseColor, elapsed());
+  };
 }
 
 // src/components/mcp-panel.tsx
@@ -930,11 +970,11 @@ function computeHeaderLayout(input) {
   };
 }
 function SkillsMcpBar(props) {
-  const [hovered, setHovered] = createSignal2(undefined);
-  const [headerWidth, setHeaderWidth] = createSignal2(INITIAL_HEADER_WIDTH);
-  const [showAll, setShowAll] = createSignal2(false);
-  const [refreshFrame, setRefreshFrame] = createSignal2(0);
-  createEffect2(() => {
+  const [hovered, setHovered] = createSignal3(undefined);
+  const [headerWidth, setHeaderWidth] = createSignal3(INITIAL_HEADER_WIDTH);
+  const [showAll, setShowAll] = createSignal3(false);
+  const [refreshFrame, setRefreshFrame] = createSignal3(0);
+  createEffect3(() => {
     if (!props.refreshing()) {
       setRefreshFrame(0);
       return;
@@ -943,7 +983,7 @@ function SkillsMcpBar(props) {
     const timer = setInterval(() => {
       setRefreshFrame((index) => (index + 1) % SPINNER_FRAMES.length);
     }, SPINNER_INTERVAL_MS);
-    onCleanup2(() => clearInterval(timer));
+    onCleanup3(() => clearInterval(timer));
   });
   const refreshGlyph = () => props.refreshing() ? SPINNER_FRAMES[refreshFrame()] : "\u21BB";
   const layout = createMemo2(() => computeHeaderLayout({
@@ -1013,6 +1053,13 @@ function SkillsMcpBar(props) {
       countFg: fg
     };
   });
+  const mcpInvoking = createMemo2(() => {
+    const s = props.invoking();
+    return s != null && s.size > 0;
+  });
+  const mcpIconFg = useBreathingColor(mcpInvoking, () => mcpColors().fg, () => normalColor());
+  const skillInvoking = createMemo2(() => props.invokingIDs().size > 0);
+  const skillIconFg = useBreathingColor(skillInvoking, () => skillColors().fg, () => normalColor());
   const refreshHover = () => hovered() === "refresh";
   const refreshHoverBg = () => refreshHover() ? props.theme().background.raised.base : undefined;
   const refreshFg = () => props.refreshing() ? props.theme().text.muted : refreshHover() ? props.theme().text.base : props.theme().text.muted;
@@ -1095,7 +1142,7 @@ function SkillsMcpBar(props) {
           _$setProp4(_el$6, "flexShrink", 0);
           _$setProp4(_el$6, "wrapMode", "none");
           _$effect4((_p$) => {
-            var _v$ = mcpColors().fg, _v$2 = TextAttributes.BOLD;
+            var _v$ = mcpIconFg(), _v$2 = TextAttributes.BOLD;
             _v$ !== _p$.e && (_p$.e = _$setProp4(_el$6, "fg", _v$, _p$.e));
             _v$2 !== _p$.t && (_p$.t = _$setProp4(_el$6, "attributes", _v$2, _p$.t));
             return _p$;
@@ -1188,7 +1235,7 @@ function SkillsMcpBar(props) {
                 _$setProp4(_el$13, "flexShrink", 0);
                 _$setProp4(_el$13, "wrapMode", "none");
                 _$effect4((_p$) => {
-                  var _v$6 = skillColors().fg, _v$7 = TextAttributes.BOLD;
+                  var _v$6 = skillIconFg(), _v$7 = TextAttributes.BOLD;
                   _v$6 !== _p$.e && (_p$.e = _$setProp4(_el$13, "fg", _v$6, _p$.e));
                   _v$7 !== _p$.t && (_p$.t = _$setProp4(_el$13, "attributes", _v$7, _p$.t));
                   return _p$;
@@ -1452,7 +1499,7 @@ import { setProp as _$setProp5 } from "@opentui/solid";
 import { createElement as _$createElement5 } from "@opentui/solid";
 import { CliRenderEvents } from "@opentui/core";
 import { useTerminalDimensions } from "@opentui/solid";
-import { For as For3, Show as Show4, createEffect as createEffect3, createMemo as createMemo3, createSignal as createSignal3, onCleanup as onCleanup3 } from "solid-js";
+import { For as For3, Show as Show4, createEffect as createEffect4, createMemo as createMemo3, createSignal as createSignal4, onCleanup as onCleanup4 } from "solid-js";
 import { dirname } from "path";
 
 // src/sidebar-types.ts
@@ -1671,7 +1718,7 @@ function extractSubagentSessionIDs(messages) {
 }
 
 // src/version.ts
-var PLUGIN_VERSION_LABEL = "v1.1.2";
+var PLUGIN_VERSION_LABEL = "v1.1.3";
 
 // src/components/skills-dialog.tsx
 var OPTIONS = [{
@@ -1773,29 +1820,29 @@ var skillContentTokenText = (skill) => `~${formatTokenCount(estimateTokens(skill
 function SkillsDialog(props) {
   const dims = useTerminalDimensions();
   const theme = () => props.ctx.theme.surface("dialog");
-  const [page, setPage] = createSignal3(props.initialPage);
-  const [subView, setSubView] = createSignal3({
+  const [page, setPage] = createSignal4(props.initialPage);
+  const [subView, setSubView] = createSignal4({
     kind: "list"
   });
-  const [addField, setAddField] = createSignal3("path");
-  const [pathInput, setPathInput] = createSignal3("");
-  const [addScope, setAddScope] = createSignal3("project");
-  const [busy, setBusy] = createSignal3(false);
-  const [notice, setNotice] = createSignal3(undefined);
-  const [settingsIndex, setSettingsIndex] = createSignal3(0);
-  const [filterIndex, setFilterIndex] = createSignal3(0);
-  const [editingField, setEditingField] = createSignal3(undefined);
-  const [filterDraft, setFilterDraft] = createSignal3("");
-  const [filterDraftOriginal, setFilterDraftOriginal] = createSignal3("");
-  const [mcpIndex, setMcpIndex] = createSignal3(0);
-  const [skillIndex, setSkillIndex] = createSignal3(0);
-  const [detailChoice, setDetailChoice] = createSignal3(0);
-  const [confirmChoice, setConfirmChoice] = createSignal3(0);
+  const [addField, setAddField] = createSignal4("path");
+  const [pathInput, setPathInput] = createSignal4("");
+  const [addScope, setAddScope] = createSignal4("project");
+  const [busy, setBusy] = createSignal4(false);
+  const [notice, setNotice] = createSignal4(undefined);
+  const [settingsIndex, setSettingsIndex] = createSignal4(0);
+  const [filterIndex, setFilterIndex] = createSignal4(0);
+  const [editingField, setEditingField] = createSignal4(undefined);
+  const [filterDraft, setFilterDraft] = createSignal4("");
+  const [filterDraftOriginal, setFilterDraftOriginal] = createSignal4("");
+  const [mcpIndex, setMcpIndex] = createSignal4(0);
+  const [skillIndex, setSkillIndex] = createSignal4(0);
+  const [detailChoice, setDetailChoice] = createSignal4(0);
+  const [confirmChoice, setConfirmChoice] = createSignal4(0);
   let alive = true;
-  onCleanup3(() => {
+  onCleanup4(() => {
     alive = false;
   });
-  const [pending, setPending] = createSignal3({});
+  const [pending, setPending] = createSignal4({});
   const value = (key) => pending()[key] ?? props.settings()[key];
   const conflict = () => value("preview") !== "off" && value("preview") === value("mention");
   let scroll;
@@ -2400,7 +2447,7 @@ function SkillsDialog(props) {
     priority: 10,
     commands: modalCommands
   }));
-  createEffect3(() => {
+  createEffect4(() => {
     if (!alive || busy())
       return;
     const sv = subView();
@@ -2413,26 +2460,26 @@ function SkillsDialog(props) {
       setNotice(NO_LONGER_REGISTERED_NOTICE);
     }
   });
-  createEffect3(() => {
+  createEffect4(() => {
     const max = visibleSkills().length;
     if (skillIndex() > max)
       setSkillIndex(max);
     else if (skillIndex() < 0)
       setSkillIndex(0);
   });
-  createEffect3(() => {
+  createEffect4(() => {
     const max = visibleServers().length;
     if (mcpIndex() > max)
       setMcpIndex(max);
     else if (mcpIndex() < 0)
       setMcpIndex(0);
   });
-  createEffect3(() => {
+  createEffect4(() => {
     const max = detailChoiceCount() - 1;
     if (detailChoice() > max)
       setDetailChoice(Math.max(0, max));
   });
-  createEffect3(() => {
+  createEffect4(() => {
     if (page() !== "settings")
       return;
     const index = settingsIndex();
@@ -2448,7 +2495,7 @@ function SkillsDialog(props) {
     };
     props.ctx.renderer.once(CliRenderEvents.FRAME, reveal);
     props.ctx.renderer.requestRender();
-    onCleanup3(() => props.ctx.renderer.off(CliRenderEvents.FRAME, reveal));
+    onCleanup4(() => props.ctx.renderer.off(CliRenderEvents.FRAME, reveal));
   });
   const noticeColor = (variant) => {
     const t = theme();
@@ -4444,7 +4491,7 @@ function SkillPreviewDialog(props) {
       }
     }]
   }));
-  const [separatorWidth, setSeparatorWidth] = createSignal4(0);
+  const [separatorWidth, setSeparatorWidth] = createSignal5(0);
   const separator = () => {
     const label = " provided by plugin ";
     const dashes = Math.max(0, separatorWidth() - label.length);
@@ -4454,14 +4501,14 @@ function SkillPreviewDialog(props) {
   let markdown;
   const scene = useRenderer();
   const syntaxStyle = createMemo4(() => createMarkdownSyntax(props.theme(), scene.nativeScene));
-  createEffect4((previous) => {
+  createEffect5((previous) => {
     const style = syntaxStyle();
     if (markdown)
       updateMarkdownCode(markdown, style);
     previous?.destroy();
     return style;
   });
-  onCleanup4(() => syntaxStyle().destroy());
+  onCleanup5(() => syntaxStyle().destroy());
   const background = () => props.theme().surface("dialog").background.base;
   const onPreviewMouseUp = (event) => {
     const url = resolveLinkToOpen(event, () => props.renderer.getSelection() !== null, props.renderer.getLinkAt);
@@ -4649,7 +4696,7 @@ var tui_default = definePlugin({
     };
     const disposePrefsScope = createRoot((dispose) => {
       let migrating = false;
-      createEffect4(() => {
+      createEffect5(() => {
         const version = settingsStore.settingsVersion;
         if (disposed || migrating || version === CURRENT_SETTINGS_VERSION)
           return;
@@ -4671,7 +4718,7 @@ var tui_default = definePlugin({
           migrating = false;
         });
       });
-      createEffect4(() => {
+      createEffect5(() => {
         if (settings().switch === "off" && ui.activeTab !== "mcp") {
           mutateUI((draft) => {
             draft.activeTab = "mcp";
@@ -4680,12 +4727,12 @@ var tui_default = definePlugin({
       });
       return dispose;
     });
-    const [loadedBySession, setLoadedBySession] = createSignal4(new Map);
-    const [invokingBySession, setInvokingBySession] = createSignal4(new Map);
-    const [invokingMcpBySession, setInvokingMcpBySession] = createSignal4(new Map);
-    const [usedMcpBySession, setUsedMcpBySession] = createSignal4(new Map);
-    const [dismissedSkillsBySession, setDismissedSkillsBySession] = createSignal4(new Map);
-    const [dismissedMcpBySession, setDismissedMcpBySession] = createSignal4(new Map);
+    const [loadedBySession, setLoadedBySession] = createSignal5(new Map);
+    const [invokingBySession, setInvokingBySession] = createSignal5(new Map);
+    const [invokingMcpBySession, setInvokingMcpBySession] = createSignal5(new Map);
+    const [usedMcpBySession, setUsedMcpBySession] = createSignal5(new Map);
+    const [dismissedSkillsBySession, setDismissedSkillsBySession] = createSignal5(new Map);
+    const [dismissedMcpBySession, setDismissedMcpBySession] = createSignal5(new Map);
     const mcpUsedCountsBySession = new Map;
     const retryingMcpBySession = new Map;
     const knownParentBySession = new Map;
@@ -4693,16 +4740,16 @@ var tui_default = definePlugin({
     const descendantHistoryPending = new Map;
     const descendantSyncRequested = new Set;
     const descendantHistoryRequested = new Set;
-    const [descendantRevision, setDescendantRevision] = createSignal4(0);
+    const [descendantRevision, setDescendantRevision] = createSignal5(0);
     const bumpDescendantRevision = () => {
       if (!disposed)
         setDescendantRevision((revision) => revision + 1);
     };
-    const [fileSamples, setFileSamples] = createSignal4(new Map);
+    const [fileSamples, setFileSamples] = createSignal5(new Map);
     const sampling = new Map;
     const backfilled = new Set;
     const backfilling = new Map;
-    const [refreshByLocation, setRefreshByLocation] = createSignal4(new Map);
+    const [refreshByLocation, setRefreshByLocation] = createSignal5(new Map);
     const compactionBySession = new Map;
     const deletedSessions = new Set;
     let refreshID = 0;
@@ -5237,7 +5284,7 @@ var tui_default = definePlugin({
         return false;
       }
     };
-    const [refreshing, setRefreshing] = createSignal4(false);
+    const [refreshing, setRefreshing] = createSignal5(false);
     const waitAtLeast = (started) => new Promise((resolve2) => {
       const remaining = REFRESH_MIN_SPIN_MS - (Date.now() - started);
       if (remaining <= 0) {
@@ -5796,7 +5843,7 @@ var tui_default = definePlugin({
       prepend: "sidebar.content",
       render: (input) => {
         const session = createMemo4(() => ctx.data.session.get(input.sessionID));
-        createEffect4(() => {
+        createEffect5(() => {
           const location = session()?.location;
           if (!location || disposed)
             return;
@@ -5808,7 +5855,7 @@ var tui_default = definePlugin({
         const panel = createMemo4(() => skillsView(input.sessionID, settings().scope, loadedBySession().get(input.sessionID) ?? EMPTY_LOADED_SKILLS));
         const mcpServers = createMemo4(() => prioritizeMcpErrors(ctx.data.location.mcp?.server?.list(session()?.location) ?? []));
         const slotLocation = () => session()?.location ?? ctx.location ?? ctx.data.location.default();
-        createEffect4(() => {
+        createEffect5(() => {
           const messages = ctx.data.session.message.list(input.sessionID);
           descendantRevision();
           const serverNames = mcpServers().map((server) => server.name);
