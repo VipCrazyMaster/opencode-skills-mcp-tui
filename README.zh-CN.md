@@ -11,9 +11,6 @@
 
 一个面向 [OpenCode](https://opencode.ai) 终端界面的 **MCP 服务器 + Skills 合并折叠侧边栏插件**：在同一个双标签折叠栏和同一个 `MCP & Skills` 管理弹窗里，查看 MCP 状态与调用、点击状态重连、查看技能状态、预览 `SKILL.md` 及其 token 估算、插入 `@技能` 附件，还可从本机目录导入技能或把它移入可恢复的回收目录。
 
-> 基于 [aihaipeng](https://github.com/aihaipeng) 的 [opencode-skills-tui](https://github.com/aihaipeng/opencode-skills-tui)（MIT）扩展。本分支新增 MCP 标签、MCP/SKILL 合并折叠栏、带白名单本地技能导入/移入回收的 `MCP & Skills` 管理弹窗、活动指示动画、点击行消除已用蓝点标记、点击状态文字重连，以及原版 MCP 管理入口。
-
-![MCP & Skills 侧边栏演示](assets/demo.gif)
 
 ## ✨ 功能
 
@@ -26,10 +23,10 @@
 - **单一折叠栏**：MCP 与 SKILL 合并为一个 `SkillsMcpBar`，只在 `sidebar.content` 挂载一次（`prepend`）。默认**收起**（`▶`），默认激活 **`MCP`** 标签。
 - **按终端本地记忆**：折叠状态与当前标签保存在插件的本地 `prefs` memory（`ctx.storage.memory("prefs")`）中，热重载保留，但按终端独立、不在 TUI 实例间同步。旧版持久化的 **`mcpView` 键已不再读写**；磁盘上残留的旧 `mcpView` 值无害，回滚到旧版插件时旧版仍能找到自己的值。
 - **单行彩色胶囊徽章标题栏**：
-  - 单行排版：`▼`/`▶` 折叠开关、紫色 **MCP** 胶囊徽章（标准 Unicode 图标 `⧉`，`U+29C9`，叠加方块；右侧带小号数量胶囊）、空白间隔（无分隔符字符）、绿色 **SKILL** 胶囊徽章（标准 Unicode 图标 `❖`，`U+2756`，四菱形组合；同样带数量胶囊）、弹性空白、muted **`│`** 竖线分隔、**`↻`** 刷新按钮与右对齐的 **`⚙`** 齿轮。标题栏只有一行高；徽章没有外边框，下方也不绘制任何内容——无论选中还是未选中，每个徽章都自带彩色底纹。
+  - 单行排版：`▼`/`▶` 折叠开关、低饱和度蓝灰 **MCP** 双色块徽章（标准 Unicode 图标 `⧉`，`U+29C9`，叠加方块；右侧为数量色块）、空白间隔（无分隔符字符）、低饱和度绿色 **SKILL** 双色块徽章（标准 Unicode 图标 `❖`，`U+2756`，四菱形组合；同样带数量色块）、弹性空白、muted **`│`** 竖线分隔、**`↻`** 刷新按钮与右对齐的 **`⚙`** 齿轮。标题栏只有一行高；徽章没有外边框，下方也不绘制任何内容。单行 TUI 字符格无法在不增加行高的情况下绘制四边内嵌轮廓，因此激活徽章采用约定的双色块配色、不带轮廓框。
   - 徽章文字标签就是 `MCP` / `SKILL`；数量以纯数字显示在标签右侧的小胶囊里（例如 `10`、`84`），不再用括号。当前激活徽章的文字加粗。`MCP` 数量为已配置 MCP 服务器总数（0 个服务器显示 `0`）。`SKILL` 数量为当前 **Display scope** 在 SKILL 标签下列出的全部条目数（包含折叠在 `more` 行后的行），不是仅当前可见行数（0 条显示 `0`；`Show sidebar` 为 `off` 时不渲染整个 SKILL 徽章）。
-  - **MCP 徽章（紫色系）**：**选中**（当前标签）使用高亮实底 `selectedBg = theme.hue.accent[200]`，hover 用 `mixRgba(selectedBg, theme.hue.accent[300], 0.25)`，高对比前景 `pickContrastColor(selectedBg, [theme.background.base, theme.text.base, theme.hue.accent[900]])`，数量胶囊背景 `mixRgba(selectedBg, theme.hue.accent[600], 0.32)`、前景 `pickContrastColor(countBg, [theme.background.base, theme.text.base, theme.hue.accent[900], theme.hue.accent[100]])`，标签**加粗**。**未选中**使用暗底 `unselectedBg = mixRgba(theme.background.base, theme.hue.accent[400], 0.30)`，hover 用 `mixRgba(unselectedBg, theme.hue.accent[400], 0.20)`，原始前景 `pickContrastColor(unselectedBg, [theme.hue.accent[200], theme.hue.accent[800], theme.hue.accent[900]])` 与 `unselectedBg` 按 0.35 混合降权（仅 65% 可见度；hover 为 0.15），数量胶囊背景 `mixRgba(hovered ? hoverBg : unselectedBg, theme.hue.accent[600], 0.35)`、前景沿用同一降权色，标签不加粗。图标 `⧉`（`U+29C9`，叠加方块；标准 Unicode，无需 Nerd Font）始终加粗并使用同一前景色。
-  - **SKILL 徽章（绿色系）**：**选中**（当前标签）使用高亮实底 `selectedBg = green`（`theme.text.feedback.success.base`），hover 用 `mixRgba(selectedBg, theme.text.base, 0.15)`，高对比前景 `pickContrastColor(selectedBg, [theme.background.base, theme.text.base])`，数量胶囊背景 `mixRgba(selectedBg, theme.background.base, 0.32)`、前景 `pickContrastColor(countBg, [theme.background.base, theme.text.base])`，标签**加粗**。**未选中**使用暗底 `unselectedBg = mixRgba(theme.background.base, green, 0.26)`，hover 用 `mixRgba(unselectedBg, green, 0.20)`，原始前景 `pickContrastColor(unselectedBg, [green, mixRgba(green, theme.text.base, 0.55)])` 与 `unselectedBg` 按 0.35 混合降权（仅 65% 可见度；hover 为 0.15），数量胶囊背景 `mixRgba(hovered ? hoverBg : unselectedBg, green, 0.35)`、前景沿用同一降权色，标签不加粗。图标 `❖`（`U+2756`，四菱形组合；标准 Unicode，无需 Nerd Font）始终加粗并使用同一前景色。
+  - **MCP 徽章（蓝灰双色块）**：**选中**（当前标签）左底色 `#8199B2`、右底色 `#35495E`、标签/图标前景 `#142019`、数字前景 `#AFC7DF`，标签**加粗**。**未选中**左底色 `#252F3B`、右底色 `#1E2630`、前景 `#71859B`，标签不加粗。hover 会轻微提亮底色。选中/未选中切换使用 `inOutSine` 缓动颜色。图标 `⧉`（`U+29C9`，叠加方块；标准 Unicode，无需 Nerd Font）始终加粗并使用同一前景色。
+  - **SKILL 徽章（绿色双色块）**：**选中**（当前标签）左底色 `#8DAA7D`、右底色 `#3C5033`、标签/图标前景 `#142019`、数字前景 `#BBD9A6`，标签**加粗**。**未选中**左底色 `#293526`、右底色 `#222C20`、前景 `#7C9471`，标签不加粗。hover 会轻微提亮底色。选中/未选中切换使用 `inOutSine` 缓动颜色。图标 `❖`（`U+2756`，四菱形组合；标准 Unicode，无需 Nerd Font）始终加粗并使用同一前景色。
   - 高亮实底始终跟随 `activeTab`：点击任一徽章会选中该标签（高亮移到新激活的标签、原标签变暗）；点击已激活的徽章保持选中且不会折叠侧边栏；hover 只轻微调整背景/前景，不改变选中身份。
   - **`⚙`** 齿轮为 muted、固定 2 列宽并右对齐；hover 背景 `background.raised.base`、前景 `text.base`。
   - **刷新按钮**：齿轮前依次是 muted 的 1 列 `│` 竖线（`U+2502`）和 2 列宽的 `↻` 刷新按钮（`U+21BB`，字符右对齐）；二者均为标准 Unicode，实测 1 列宽，无需特殊字体。竖线无点击行为，鼠标移入会清除标签 hover。刷新按钮默认 `text.muted`，hover 用 `text.base` / `background.raised.base`；刷新进行中 `↻` 会替换为共用的 100ms braille 旋转帧（`SPINNER_FRAMES`，每帧 1 列宽，前景保持 muted），并保证至少 400ms 可见反馈，刷新结束后恢复 `↻`。点击刷新会对当前 location 执行 MCP 状态 `invalidate` + `sync`，自动通过宿主 MCP `connect` 接口重连 `failed` 的 MCP 服务器并再次同步 MCP 状态以呈现最新结果（`needs_auth` 与 `disabled` 不会自动连接），同时 invalidate + 重新扫描技能（`skill.invalidate` + `refreshSkills`，内部同时 sync skill 与 agent）；刷新期间重复点击被忽略，成功静默，重连后仍为 `failed` 的服务器保留 `Error` 状态，任何刷新或重连失败都会显示错误 toast `Failed to refresh MCP and skills: …`。
@@ -300,14 +297,13 @@ bun run compile   # 仅修改 src 后需要
 | 项目 | 颜色 |
 | --- | --- |
 | 折叠箭头 `▼` / `▶` | dark 白色 / light 黑色 |
-| MCP 徽章背景（选中 / 未选中） | 选中：`theme.hue.accent[200]`，hover `mixRgba(selectedBg, theme.hue.accent[300], 0.25)`；未选中：`mixRgba(theme.background.base, theme.hue.accent[400], 0.30)`，hover `mixRgba(unselectedBg, theme.hue.accent[400], 0.20)` |
-| MCP 徽章前景（图标 `⧉` `U+29C9`、标签、数量胶囊） | 选中：`pickContrastColor(selectedBg, [theme.background.base, theme.text.base, theme.hue.accent[900]])`，标签加粗；未选中：原始 `pickContrastColor(unselectedBg, [theme.hue.accent[200], theme.hue.accent[800], theme.hue.accent[900]])` 与 `unselectedBg` 按 0.35 混合降权（hover 0.15），标签不加粗；图标始终加粗 |
-| MCP 数量胶囊背景 | 选中：`mixRgba(selectedBg, theme.hue.accent[600], 0.32)`，前景 `pickContrastColor(countBg, [theme.background.base, theme.text.base, theme.hue.accent[900], theme.hue.accent[100]])`；未选中：`mixRgba(hovered ? hoverBg : unselectedBg, theme.hue.accent[600], 0.35)`，前景沿用未选中降权色 |
-| SKILL 徽章背景（选中 / 未选中） | 选中：`green`（`theme.text.feedback.success.base`），hover `mixRgba(selectedBg, theme.text.base, 0.15)`；未选中：`mixRgba(theme.background.base, green, 0.26)`，hover `mixRgba(unselectedBg, green, 0.20)` |
-| SKILL 徽章前景（图标 `❖` `U+2756`、标签、数量胶囊） | 选中：`pickContrastColor(selectedBg, [theme.background.base, theme.text.base])`，标签加粗；未选中：原始 `pickContrastColor(unselectedBg, [green, mixRgba(green, theme.text.base, 0.55)])` 与 `unselectedBg` 按 0.35 混合降权（hover 0.15），标签不加粗；图标始终加粗 |
-| SKILL 数量胶囊背景 | 选中：`mixRgba(selectedBg, theme.background.base, 0.32)`，前景 `pickContrastColor(countBg, [theme.background.base, theme.text.base])`；未选中：`mixRgba(hovered ? hoverBg : unselectedBg, green, 0.35)`，前景沿用未选中降权色 |
+| MCP 徽章（选中） | 左 `#8199B2`、右 `#35495E`、标签/图标 `#142019`、数字 `#AFC7DF` |
+| MCP 徽章（未选中） | 左 `#252F3B`、右 `#1E2630`、标签/图标/数字 `#71859B` |
+| SKILL 徽章（选中） | 左 `#8DAA7D`、右 `#3C5033`、标签/图标 `#142019`、数字 `#BBD9A6` |
+| SKILL 徽章（未选中） | 左 `#293526`、右 `#222C20`、标签/图标/数字 `#7C9471` |
+| 选中/未选中切换 | 调色板颜色通过 `inOutSine`（`useEasedProgress`）双向缓动；布局不移动 |
 | 徽章间隔 | 徽章之间的空白（无分隔符字符） |
-| 徽章行 | 单行高；选中与未选中徽章都带各自彩色胶囊底纹，无外边框，下方不绘制内容 |
+| 徽章行 | 单行高；选中与未选中徽章都带双色块底纹，无外边框，下方不绘制内容 |
 | 竖线 `│` | `text.muted`（无点击行为） |
 | 刷新 `↻` | `text.muted`；hover 为 `text.base`，背景 `background.raised.base`；刷新中保持 muted |
 | 齿轮 `⚙` | `text.muted`；hover 为 `text.base`，背景 `background.raised.base` |
@@ -345,7 +341,7 @@ bun run compile   # 仅修改 src 后需要
 | MCP 页中的状态文字 | `failed` 红、`needs_auth` 黄，其余 muted |
 | 只读技能说明与详情字段 | muted |
 
-颜色随当前模式／主题更新。
+徽章使用上述固定配色；其余 UI 颜色随当前模式／主题更新。
 
 ## 💡 注意事项
 
@@ -385,7 +381,7 @@ opencode-skills-mcp-tui/
 │   ├── settings-migrate.test.ts     # v2 设置迁移与默认值工厂测试
 │   ├── color-utils.test.ts          # 颜色混色/对比度测试
 │   └── skill-data / mcp-data / open-link / runtime-imports 测试
-├── assets/                          # 演示与界面截图素材（demo.gif、侧边栏/管理弹窗 PNG）
+├── assets/                          # 界面截图素材（侧边栏/管理弹窗 PNG）
 ├── dist/tui.js                      # 生成的 TUI 构建产物（已提交）
 ├── index.ts                         # 宿主要求的空操作 server 入口
 ├── tui.tsx                          # 转出 dist/tui.js 的包入口
