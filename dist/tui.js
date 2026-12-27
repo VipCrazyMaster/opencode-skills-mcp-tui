@@ -24,7 +24,7 @@ import { memo as _$memo3 } from "@opentui/solid";
 import { setProp as _$setProp4 } from "@opentui/solid";
 import { createElement as _$createElement4 } from "@opentui/solid";
 import { Show as Show3, createEffect as createEffect3, createMemo as createMemo2, createSignal as createSignal3, onCleanup as onCleanup3 } from "solid-js";
-import { TextAttributes } from "@opentui/core";
+import { RGBA as RGBA3, TextAttributes } from "@opentui/core";
 
 // src/color-utils.ts
 import { RGBA } from "@opentui/core";
@@ -33,35 +33,6 @@ function mixRgba(bg, fg, fgWeight) {
   const weight = clamp01(fgWeight);
   const inverse = 1 - weight;
   return RGBA.fromValues(bg.r * inverse + fg.r * weight, bg.g * inverse + fg.g * weight, bg.b * inverse + fg.b * weight, bg.a * inverse + fg.a * weight);
-}
-function linearizeChannel(channel) {
-  const value = clamp01(channel);
-  return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
-}
-function relativeLuminance(color) {
-  return 0.2126 * linearizeChannel(color.r) + 0.7152 * linearizeChannel(color.g) + 0.0722 * linearizeChannel(color.b);
-}
-function contrastRatio(a, b) {
-  const first = relativeLuminance(a);
-  const second = relativeLuminance(b);
-  const lighter = Math.max(first, second);
-  const darker = Math.min(first, second);
-  return (lighter + 0.05) / (darker + 0.05);
-}
-function pickContrastColor(bg, candidates) {
-  if (candidates.length === 0)
-    throw new Error("pickContrastColor requires at least one candidate");
-  let best = candidates[0];
-  let bestRatio = contrastRatio(bg, best);
-  for (let index = 1;index < candidates.length; index++) {
-    const candidate = candidates[index];
-    const ratio = contrastRatio(bg, candidate);
-    if (ratio > bestRatio) {
-      best = candidate;
-      bestRatio = ratio;
-    }
-  }
-  return best;
 }
 
 // src/components/activity-spinner.tsx
@@ -106,6 +77,10 @@ import { RGBA as RGBA2, Timeline } from "@opentui/core";
 var BREATHING_PERIOD_MS = 1400;
 var BREATHING_INTERVAL_MS = 55;
 var BREATHING_MIN_ACTIVE_MS = 1500;
+var EASE_IN_OUT_SINE = "inOutSine";
+var TRANSITION_DURATION_MS = 260;
+var TRANSITION_INTERVAL_MS = 16;
+var clamp012 = (value) => Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0));
 function mixRgb(base, highlight, weight) {
   const inverse = 1 - weight;
   return RGBA2.fromValues(base.r * inverse + highlight.r * weight, base.g * inverse + highlight.g * weight, base.b * inverse + highlight.b * weight, base.a);
@@ -143,7 +118,7 @@ function useBreathingWeight(active) {
   timeline.add(target, {
     value: 1,
     duration: BREATHING_PERIOD_MS / 2,
-    ease: "inOutSine",
+    ease: EASE_IN_OUT_SINE,
     alternate: true,
     loop: true,
     onUpdate: () => setWeight(target.value)
@@ -176,6 +151,55 @@ function useBreathingWeight(active) {
   });
   onCleanup2(stop);
   return weight;
+}
+function useEasedProgress(trigger, duration = TRANSITION_DURATION_MS) {
+  const [progress, setProgress] = createSignal2(1);
+  const target = { value: 1 };
+  let timer;
+  const stop = () => {
+    if (timer !== undefined) {
+      clearInterval(timer);
+      timer = undefined;
+    }
+  };
+  const timeline = new Timeline({ duration, loop: false, autoplay: false });
+  timeline.add(target, {
+    value: 1,
+    duration,
+    ease: EASE_IN_OUT_SINE,
+    onUpdate: () => setProgress(clamp012(target.value)),
+    onComplete: () => {
+      setProgress(1);
+      stop();
+    }
+  });
+  let last = 0;
+  let mounted = false;
+  createEffect2(() => {
+    trigger();
+    stop();
+    if (!mounted) {
+      mounted = true;
+      target.value = 1;
+      setProgress(1);
+      return;
+    }
+    target.value = 0;
+    setProgress(0);
+    timeline.restart();
+    last = performance.now();
+    timer = setInterval(() => {
+      const now = performance.now();
+      timeline.update(Math.max(0, now - last));
+      last = now;
+      if (timeline.isComplete) {
+        setProgress(1);
+        stop();
+      }
+    }, TRANSITION_INTERVAL_MS);
+  });
+  onCleanup2(stop);
+  return progress;
 }
 
 // src/components/mcp-panel.tsx
@@ -1032,65 +1056,84 @@ function SkillsMcpBar(props) {
   }));
   const normalColor = () => props.themeMode() === "light" ? "#000000" : "#ffffff";
   const mcpPalette = (selected, isHovered) => {
-    const theme = props.theme();
-    const hue = theme.hue.accent;
-    const base = theme.background.base;
     if (selected) {
-      const selectedBg = hue[200];
-      const bg2 = isHovered ? mixRgba(selectedBg, hue[300], 0.25) : selectedBg;
-      const fg2 = pickContrastColor(selectedBg, [base, theme.text.base, hue[900]]);
-      const countBg2 = mixRgba(selectedBg, hue[600], 0.32);
-      const countFg = pickContrastColor(countBg2, [base, theme.text.base, hue[900], hue[100]]);
+      const left2 = RGBA3.fromHex("#8199B2");
+      const frame = RGBA3.fromHex("#AFC7DF");
+      const bg = isHovered ? mixRgba(left2, frame, 0.2) : left2;
       return {
-        bg: bg2,
-        fg: fg2,
-        countBg: countBg2,
-        countFg
+        bg,
+        fg: RGBA3.fromHex("#142019"),
+        countBg: RGBA3.fromHex("#35495E"),
+        countFg: frame
       };
     }
-    const unselectedBg = mixRgba(base, hue[400], 0.3);
-    const bg = isHovered ? mixRgba(unselectedBg, hue[400], 0.2) : unselectedBg;
-    const rawFg = pickContrastColor(unselectedBg, [hue[200], hue[800], hue[900]]);
-    const fg = mixRgba(rawFg, unselectedBg, isHovered ? 0.15 : 0.35);
-    const countBg = mixRgba(bg, hue[600], 0.35);
+    const left = RGBA3.fromHex("#252F3B");
+    const right = RGBA3.fromHex("#1E2630");
+    const text = RGBA3.fromHex("#71859B");
     return {
-      bg,
-      fg,
-      countBg,
-      countFg: fg
+      bg: isHovered ? mixRgba(left, text, 0.15) : left,
+      fg: text,
+      countBg: isHovered ? mixRgba(right, text, 0.12) : right,
+      countFg: text
     };
   };
-  const mcpColors = createMemo2(() => mcpPalette(props.activeTab() === "mcp", hovered() === "mcp"));
   const skillPalette = (selected, isHovered) => {
-    const theme = props.theme();
-    const green = theme.text.feedback.success.base;
-    const base = theme.background.base;
     if (selected) {
-      const selectedBg = green;
-      const bg2 = isHovered ? mixRgba(selectedBg, theme.text.base, 0.15) : selectedBg;
-      const fg2 = pickContrastColor(selectedBg, [base, theme.text.base]);
-      const countBg2 = mixRgba(selectedBg, base, 0.32);
-      const countFg = pickContrastColor(countBg2, [base, theme.text.base]);
+      const left2 = RGBA3.fromHex("#8DAA7D");
+      const frame = RGBA3.fromHex("#BBD9A6");
+      const bg = isHovered ? mixRgba(left2, frame, 0.2) : left2;
       return {
-        bg: bg2,
-        fg: fg2,
-        countBg: countBg2,
-        countFg
+        bg,
+        fg: RGBA3.fromHex("#142019"),
+        countBg: RGBA3.fromHex("#3C5033"),
+        countFg: frame
       };
     }
-    const unselectedBg = mixRgba(base, green, 0.26);
-    const bg = isHovered ? mixRgba(unselectedBg, green, 0.2) : unselectedBg;
-    const rawFg = pickContrastColor(unselectedBg, [green, mixRgba(green, theme.text.base, 0.55)]);
-    const fg = mixRgba(rawFg, unselectedBg, isHovered ? 0.15 : 0.35);
-    const countBg = mixRgba(bg, green, 0.35);
+    const left = RGBA3.fromHex("#293526");
+    const right = RGBA3.fromHex("#222C20");
+    const text = RGBA3.fromHex("#7C9471");
     return {
-      bg,
-      fg,
-      countBg,
-      countFg: fg
+      bg: isHovered ? mixRgba(left, text, 0.15) : left,
+      fg: text,
+      countBg: isHovered ? mixRgba(right, text, 0.12) : right,
+      countFg: text
     };
   };
-  const skillColors = createMemo2(() => skillPalette(props.activeTab() === "skill", hovered() === "skill"));
+  const [stateTrigger, setStateTrigger] = createSignal3(0);
+  const [previousTab, setPreviousTab] = createSignal3(undefined);
+  let currentTab = props.activeTab();
+  createEffect3(() => {
+    const tab = props.activeTab();
+    if (tab === currentTab)
+      return;
+    setPreviousTab(currentTab);
+    currentTab = tab;
+    setStateTrigger((value) => value + 1);
+  });
+  const stateProgress = useEasedProgress(stateTrigger);
+  const stateAmount = (tab) => {
+    const progress = stateProgress();
+    if (props.activeTab() === tab)
+      return progress;
+    if (previousTab() === tab)
+      return 1 - progress;
+    return 0;
+  };
+  const blendColors = (tab) => {
+    const palette = tab === "mcp" ? mcpPalette : skillPalette;
+    const isHovered = hovered() === tab;
+    const active = palette(true, isHovered);
+    const inactive = palette(false, isHovered);
+    const amount = stateAmount(tab);
+    return {
+      bg: mixRgba(inactive.bg, active.bg, amount),
+      fg: mixRgba(inactive.fg, active.fg, amount),
+      countBg: mixRgba(inactive.countBg, active.countBg, amount),
+      countFg: mixRgba(inactive.countFg, active.countFg, amount)
+    };
+  };
+  const mcpColors = createMemo2(() => blendColors("mcp"));
+  const skillColors = createMemo2(() => blendColors("skill"));
   const mcpInvoking = useMinimumActive(createMemo2(() => {
     const s = props.invoking();
     return s != null && s.size > 0;
@@ -1758,7 +1801,7 @@ function extractSubagentSessionIDs(messages) {
 }
 
 // src/version.ts
-var PLUGIN_VERSION_LABEL = "v1.1.1";
+var PLUGIN_VERSION_LABEL = "v1.1.4";
 
 // src/components/skills-dialog.tsx
 var OPTIONS = [{

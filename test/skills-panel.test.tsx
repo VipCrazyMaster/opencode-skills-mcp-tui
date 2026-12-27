@@ -5375,28 +5375,30 @@ test("MCP purple and SKILL green badge colors, hover mixing, bold selection and 
   context.theme.background.raised = { base: raised, high: RGBA.fromHex("#30363d"), max: RGBA.fromHex("#3d444d") }
   context.theme.text.feedback.success.base = green
   Object.assign(context.theme.text, { base: textBase, muted: textMuted })
-  const mcpSelectedBg = accent[200]
-  const mcpUnselectedBg = mixRgba(bgBase, accent[400], 0.30)
-  const mcpHoverSelectedBg = mixRgba(mcpSelectedBg, accent[300], 0.25)
-  const mcpHoverUnselectedBg = mixRgba(mcpUnselectedBg, accent[400], 0.20)
-  const mcpSelectedFg = pickContrastColor(mcpSelectedBg, [bgBase, textBase, accent[900]])
-  const mcpSelectedCountBg = mixRgba(mcpSelectedBg, accent[600], 0.32)
-  const mcpSelectedCountFg = pickContrastColor(mcpSelectedCountBg, [bgBase, textBase, accent[900], accent[100]])
-  const mcpUnselectedRawFg = pickContrastColor(mcpUnselectedBg, [accent[200], accent[800], accent[900]])
-  const mcpUnselectedFg = (hovered: boolean) => mixRgba(mcpUnselectedRawFg, mcpUnselectedBg, hovered ? 0.15 : 0.35)
-  const mcpUnselectedCountBg = (hovered: boolean) => mixRgba(hovered ? mcpHoverUnselectedBg : mcpUnselectedBg, accent[600], 0.35)
-  const mcpUnselectedCountFg = (hovered: boolean) => mcpUnselectedFg(hovered)
-  const skillSelectedBg = green
-  const skillUnselectedBg = mixRgba(bgBase, green, 0.26)
-  const skillHoverSelectedBg = mixRgba(skillSelectedBg, textBase, 0.15)
-  const skillHoverUnselectedBg = mixRgba(skillUnselectedBg, green, 0.20)
-  const skillSelectedFg = pickContrastColor(skillSelectedBg, [bgBase, textBase])
-  const skillSelectedCountBg = mixRgba(skillSelectedBg, bgBase, 0.32)
-  const skillSelectedCountFg = pickContrastColor(skillSelectedCountBg, [bgBase, textBase])
-  const skillUnselectedRawFg = pickContrastColor(skillUnselectedBg, [green, mixRgba(green, textBase, 0.55)])
-  const skillUnselectedFg = (hovered: boolean) => mixRgba(skillUnselectedRawFg, skillUnselectedBg, hovered ? 0.15 : 0.35)
-  const skillUnselectedCountBg = (hovered: boolean) => mixRgba(hovered ? skillHoverUnselectedBg : skillUnselectedBg, green, 0.35)
-  const skillUnselectedCountFg = (hovered: boolean) => skillUnselectedFg(hovered)
+  const mcpSelectedBg = RGBA.fromHex("#8199B2")
+  const mcpSelectedFrame = RGBA.fromHex("#AFC7DF")
+  const mcpSelectedFg = RGBA.fromHex("#142019")
+  const mcpSelectedCountBg = RGBA.fromHex("#35495E")
+  const mcpSelectedCountFg = mcpSelectedFrame
+  const mcpUnselectedBg = RGBA.fromHex("#252F3B")
+  const mcpUnselectedCountRest = RGBA.fromHex("#1E2630")
+  const mcpUnselectedFg = RGBA.fromHex("#71859B")
+  const mcpHoverSelectedBg = mixRgba(mcpSelectedBg, mcpSelectedFrame, 0.20)
+  const mcpHoverUnselectedBg = mixRgba(mcpUnselectedBg, mcpUnselectedFg, 0.15)
+  const mcpUnselectedCountBg = (hovered: boolean) => hovered ? mixRgba(mcpUnselectedCountRest, mcpUnselectedFg, 0.12) : mcpUnselectedCountRest
+  const mcpUnselectedCountFg = (_hovered: boolean) => mcpUnselectedFg
+  const skillSelectedBg = RGBA.fromHex("#8DAA7D")
+  const skillSelectedFrame = RGBA.fromHex("#BBD9A6")
+  const skillSelectedFg = RGBA.fromHex("#142019")
+  const skillSelectedCountBg = RGBA.fromHex("#3C5033")
+  const skillSelectedCountFg = skillSelectedFrame
+  const skillUnselectedBg = RGBA.fromHex("#293526")
+  const skillUnselectedCountRest = RGBA.fromHex("#222C20")
+  const skillUnselectedFg = RGBA.fromHex("#7C9471")
+  const skillHoverSelectedBg = mixRgba(skillSelectedBg, skillSelectedFrame, 0.20)
+  const skillHoverUnselectedBg = mixRgba(skillUnselectedBg, skillUnselectedFg, 0.15)
+  const skillUnselectedCountBg = (hovered: boolean) => hovered ? mixRgba(skillUnselectedCountRest, skillUnselectedFg, 0.12) : skillUnselectedCountRest
+  const skillUnselectedCountFg = (_hovered: boolean) => skillUnselectedFg
   type BadgeState = "selected" | "unselected" | "selected-hover" | "unselected-hover"
   await withPanel(context, async (view) => {
     await view.waitForFrame((frame) => frame.includes("SKILL  1") && frame.includes("• One"))
@@ -5408,7 +5410,7 @@ test("MCP purple and SKILL green badge colors, hover mixing, bold selection and 
       const selected = state.startsWith("selected")
       const hovered = state.endsWith("hover")
       const bg = selected ? (hovered ? mcpHoverSelectedBg : mcpSelectedBg) : (hovered ? mcpHoverUnselectedBg : mcpUnselectedBg)
-      const fg = selected ? mcpSelectedFg : mcpUnselectedFg(hovered)
+      const fg = selected ? mcpSelectedFg : mcpUnselectedFg
       const countBg = selected ? mcpSelectedCountBg : mcpUnselectedCountBg(hovered)
       const countFg = selected ? mcpSelectedCountFg : mcpUnselectedCountFg(hovered)
       const tab = nodeOf(view, "mcp-skill-bar.tab-mcp")
@@ -5426,7 +5428,7 @@ test("MCP purple and SKILL green badge colors, hover mixing, bold selection and 
       const selected = state.startsWith("selected")
       const hovered = state.endsWith("hover")
       const bg = selected ? (hovered ? skillHoverSelectedBg : skillSelectedBg) : (hovered ? skillHoverUnselectedBg : skillUnselectedBg)
-      const fg = selected ? skillSelectedFg : skillUnselectedFg(hovered)
+      const fg = selected ? skillSelectedFg : skillUnselectedFg
       const countBg = selected ? skillSelectedCountBg : skillUnselectedCountBg(hovered)
       const countFg = selected ? skillSelectedCountFg : skillUnselectedCountFg(hovered)
       const tab = nodeOf(view, "mcp-skill-bar.tab-skill")
@@ -5449,16 +5451,20 @@ test("MCP purple and SKILL green badge colors, hover mixing, bold selection and 
     // Selected badges are visibly brighter and higher-contrast than unselected badges on the dark theme.
     expect(relativeLuminance(mcpSelectedBg)).toBeGreaterThan(relativeLuminance(mcpUnselectedBg))
     expect(relativeLuminance(skillSelectedBg)).toBeGreaterThan(relativeLuminance(skillUnselectedBg))
-    expect(contrastRatio(mcpSelectedFg, mcpSelectedBg)).toBeGreaterThan(contrastRatio(mcpUnselectedFg(false), mcpUnselectedBg))
-    expect(contrastRatio(skillSelectedFg, skillSelectedBg)).toBeGreaterThan(contrastRatio(skillUnselectedFg(false), skillUnselectedBg))
+    expect(contrastRatio(mcpSelectedFg, mcpSelectedBg)).toBeGreaterThan(contrastRatio(mcpUnselectedFg, mcpUnselectedBg))
+    expect(contrastRatio(skillSelectedFg, skillSelectedBg)).toBeGreaterThan(contrastRatio(skillUnselectedFg, skillUnselectedBg))
 
-    // Clicking MCP moves the bright highlight to MCP and dims SKILL.
+    // Clicking MCP moves the bright highlight to MCP and dims SKILL after the eased color transition.
     await clickNode(view, "mcp-skill-bar.tab-mcp")
     await view.waitForFrame((frame) => frame.includes("No MCP servers configured"))
+    await Bun.sleep(300)
+    await view.flush()
     expectMcp("selected")
     expectSkill("unselected")
     await clickNode(view, "mcp-skill-bar.tab-skill")
     await view.waitForFrame((frame) => frame.includes("• One"))
+    await Bun.sleep(300)
+    await view.flush()
 
     // Hovering the selected SKILL badge lightens it slightly; it stays bold.
     const tabSkill = nodeOf(view, "mcp-skill-bar.tab-skill")
@@ -5517,23 +5523,11 @@ test("invoking MCP and SKILL badges blink their icons between highlighted and no
     }
     const mcpIconFg = () => iconFg("\u{29C9}")
     const skillIconFg = () => iconFg("\u{2756}")
-    // Compute the two icon colors from the same palette rules: selected (highlight) vs unselected (normal).
-    const theme = context.theme
-    const mcpSelectedFg = pickContrastColor(theme.hue.accent[200], [theme.background.base, theme.text.base, theme.hue.accent[900]])
-    const mcpUnselectedBg = mixRgba(theme.background.base, theme.hue.accent[400], 0.30)
-    const mcpUnselectedFg = mixRgba(
-      pickContrastColor(mcpUnselectedBg, [theme.hue.accent[200], theme.hue.accent[800], theme.hue.accent[900]]),
-      mcpUnselectedBg,
-      0.35,
-    )
-    const green = theme.text.feedback.success.base
-    const skillSelectedFg = pickContrastColor(green, [theme.background.base, theme.text.base])
-    const skillUnselectedBg = mixRgba(theme.background.base, green, 0.26)
-    const skillUnselectedFg = mixRgba(
-      pickContrastColor(skillUnselectedBg, [green, mixRgba(green, theme.text.base, 0.55)]),
-      skillUnselectedBg,
-      0.35,
-    )
+    // Palette foregrounds from the design spec: active icon/name dark, inactive tinted.
+    const mcpSelectedFg = RGBA.fromHex("#142019")
+    const mcpUnselectedFg = RGBA.fromHex("#71859B")
+    const skillSelectedFg = RGBA.fromHex("#142019")
+    const skillUnselectedFg = RGBA.fromHex("#7C9471")
     const baseMcp = mcpIconFg()
     const baseSkill = skillIconFg()
     const distanceTo = (rgba: RGBA, target: RGBA) =>
@@ -5594,42 +5588,32 @@ test.each(["mcp", "skill"] as const)("activeTab %s renders the selected badge br
       const tab = nodeOf(view, "mcp-skill-bar.tab-mcp")
       expect((labelSpan("MCP").attributes & TextAttributes.BOLD) !== 0).toBe(selected)
       if (selected) {
-        const selectedBg = accent[200]
-        const countBg = mixRgba(selectedBg, accent[600], 0.32)
-        expect(tab.backgroundColor.equals(selectedBg)).toBe(true)
-        expect(labelSpan("MCP").fg.equals(pickContrastColor(selectedBg, [bgBase, textBase, accent[900]]))).toBe(true)
-        expect(spanOf("2").fg.equals(pickContrastColor(countBg, [bgBase, textBase, accent[900], accent[100]]))).toBe(true)
+        expect(tab.backgroundColor.equals(RGBA.fromHex("#8199B2"))).toBe(true)
+        expect(labelSpan("MCP").fg.equals(RGBA.fromHex("#142019"))).toBe(true)
+        expect(spanOf("2").fg.equals(RGBA.fromHex("#AFC7DF"))).toBe(true)
       } else {
-        const unselectedBg = mixRgba(bgBase, accent[400], 0.30)
-        const rawFg = pickContrastColor(unselectedBg, [accent[200], accent[800], accent[900]])
-        const fg = mixRgba(rawFg, unselectedBg, 0.35)
-        expect(tab.backgroundColor.equals(unselectedBg)).toBe(true)
-        expect(labelSpan("MCP").fg.equals(fg)).toBe(true)
-        expect(spanOf("2").fg.equals(fg)).toBe(true)
+        expect(tab.backgroundColor.equals(RGBA.fromHex("#252F3B"))).toBe(true)
+        expect(labelSpan("MCP").fg.equals(RGBA.fromHex("#71859B"))).toBe(true)
+        expect(spanOf("2").fg.equals(RGBA.fromHex("#71859B"))).toBe(true)
       }
     }
     const expectSkill = (selected: boolean) => {
       const tab = nodeOf(view, "mcp-skill-bar.tab-skill")
       expect((labelSpan("SKILL").attributes & TextAttributes.BOLD) !== 0).toBe(selected)
       if (selected) {
-        const selectedBg = green
-        const countBg = mixRgba(selectedBg, bgBase, 0.32)
-        expect(tab.backgroundColor.equals(selectedBg)).toBe(true)
-        expect(labelSpan("SKILL").fg.equals(pickContrastColor(selectedBg, [bgBase, textBase]))).toBe(true)
-        expect(spanOf("1").fg.equals(pickContrastColor(countBg, [bgBase, textBase]))).toBe(true)
+        expect(tab.backgroundColor.equals(RGBA.fromHex("#8DAA7D"))).toBe(true)
+        expect(labelSpan("SKILL").fg.equals(RGBA.fromHex("#142019"))).toBe(true)
+        expect(spanOf("1").fg.equals(RGBA.fromHex("#BBD9A6"))).toBe(true)
       } else {
-        const unselectedBg = mixRgba(bgBase, green, 0.26)
-        const rawFg = pickContrastColor(unselectedBg, [green, mixRgba(green, textBase, 0.55)])
-        const fg = mixRgba(rawFg, unselectedBg, 0.35)
-        expect(tab.backgroundColor.equals(unselectedBg)).toBe(true)
-        expect(labelSpan("SKILL").fg.equals(fg)).toBe(true)
-        expect(spanOf("1").fg.equals(fg)).toBe(true)
+        expect(tab.backgroundColor.equals(RGBA.fromHex("#293526"))).toBe(true)
+        expect(labelSpan("SKILL").fg.equals(RGBA.fromHex("#7C9471"))).toBe(true)
+        expect(spanOf("1").fg.equals(RGBA.fromHex("#7C9471"))).toBe(true)
       }
     }
     expectMcp(activeTab === "mcp")
     expectSkill(activeTab === "skill")
-    const selectedBg = activeTab === "mcp" ? accent[200] : green
-    const unselectedBg = activeTab === "mcp" ? mixRgba(bgBase, accent[400], 0.30) : mixRgba(bgBase, green, 0.26)
+    const selectedBg = activeTab === "mcp" ? RGBA.fromHex("#8199B2") : RGBA.fromHex("#8DAA7D")
+    const unselectedBg = activeTab === "mcp" ? RGBA.fromHex("#252F3B") : RGBA.fromHex("#293526")
     expect(relativeLuminance(selectedBg)).toBeGreaterThan(relativeLuminance(unselectedBg))
   }, { width: 50, height: 12 })
 })
@@ -7074,10 +7058,10 @@ test("Settings page shows the plugin version row while other manager pages hide 
     host.open()
     await view.waitForFrame((frame) => frame.includes("Show sidebar") && frame.includes("Display scope"))
     const version = nodeOf(view, "manager-dialog.version")
-    expect(cell(view, "manager-dialog.version")).toBe("v1.1.1")
+    expect(cell(view, "manager-dialog.version")).toBe("v1.1.4")
     expect(version.height).toBe(1)
     expect(version.y).toBeLessThan(nodeOf(view, "manager-dialog.footer").y)
-    const versionSpan = view.captureSpans().lines[version.y].spans.find((span) => span.text.includes("v1.1.1"))!
+    const versionSpan = view.captureSpans().lines[version.y].spans.find((span) => span.text.includes("v1.1.4"))!
     expect(versionSpan.fg.equals(context.theme.text.muted)).toBe(true)
     for (const key of ["switch", "scope", "visibleSkills", "preview", "mention"]) {
       expect(nodeOf(view, `skills-sider.${key}`)).toBeDefined()
@@ -7087,7 +7071,7 @@ test("Settings page shows the plugin version row while other manager pages hide 
     for (let index = 0; index < 5; index++) view.mockInput.pressArrow("down")
     await view.waitForFrame((frame) => frame.includes("Show sidebar"))
     expect(nodeOf(view, "skills-sider.switch").backgroundColor.equals(context.theme.surface("dialog").background.action.primary.focused)).toBe(true)
-    expect(cell(view, "manager-dialog.version")).toBe("v1.1.1")
+    expect(cell(view, "manager-dialog.version")).toBe("v1.1.4")
 
     for (const page of ["mcp", "skill", "filter"] as const) {
       await clickNode(view, `manager-dialog.nav.${page}`)
@@ -7096,7 +7080,7 @@ test("Settings page shows the plugin version row while other manager pages hide 
     }
     await clickNode(view, "manager-dialog.nav.settings")
     await view.waitForFrame((frame) => frame.includes("Show sidebar") && frame.includes("Display scope"))
-    expect(cell(view, "manager-dialog.version")).toBe("v1.1.1")
+    expect(cell(view, "manager-dialog.version")).toBe("v1.1.4")
   })
 })
 

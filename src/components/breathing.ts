@@ -11,6 +11,12 @@ export const BREATHING_INTERVAL_MS = 55
 /** Keep short tool calls visibly animated for at least one full breathing cycle. */
 export const BREATHING_MIN_ACTIVE_MS = 1500
 
+/** Shared in-out sine easing for breathing and one-shot state transitions. */
+const EASE_IN_OUT_SINE = "inOutSine" as const
+const TRANSITION_DURATION_MS = 260
+const TRANSITION_INTERVAL_MS = 16
+const clamp01 = (value: number) => Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0))
+
 const toRgba = (color: string | RGBA): RGBA => (typeof color === "string" ? RGBA.fromHex(color) : color)
 
 declare const performance: { now(): number }
@@ -65,7 +71,7 @@ export function useBreathingWeight(active: Accessor<boolean>): Accessor<number> 
   timeline.add(target, {
     value: 1,
     duration: BREATHING_PERIOD_MS / 2,
-    ease: "inOutSine",
+    ease: EASE_IN_OUT_SINE,
     alternate: true,
     loop: true,
     onUpdate: () => setWeight(target.value),
@@ -98,4 +104,58 @@ export function useBreathingWeight(active: Accessor<boolean>): Accessor<number> 
   })
   onCleanup(stop)
   return weight
+}
+
+/**
+ * One-shot 0 → 1 eased transition restarted whenever `trigger` changes.
+ * Reuses the breathing Timeline and `inOutSine` easing; the initial render is settled at 1.
+ */
+export function useEasedProgress(trigger: Accessor<unknown>, duration = TRANSITION_DURATION_MS): Accessor<number> {
+  const [progress, setProgress] = createSignal(1)
+  const target = { value: 1 }
+  let timer: ReturnType<typeof setInterval> | undefined
+  const stop = () => {
+    if (timer !== undefined) {
+      clearInterval(timer)
+      timer = undefined
+    }
+  }
+  const timeline = new Timeline({ duration, loop: false, autoplay: false })
+  timeline.add(target, {
+    value: 1,
+    duration,
+    ease: EASE_IN_OUT_SINE,
+    onUpdate: () => setProgress(clamp01(target.value)),
+    onComplete: () => {
+      setProgress(1)
+      stop()
+    },
+  })
+  let last = 0
+  let mounted = false
+  createEffect(() => {
+    trigger()
+    stop()
+    if (!mounted) {
+      mounted = true
+      target.value = 1
+      setProgress(1)
+      return
+    }
+    target.value = 0
+    setProgress(0)
+    timeline.restart()
+    last = performance.now()
+    timer = setInterval(() => {
+      const now = performance.now()
+      timeline.update(Math.max(0, now - last))
+      last = now
+      if (timeline.isComplete) {
+        setProgress(1)
+        stop()
+      }
+    }, TRANSITION_INTERVAL_MS)
+  })
+  onCleanup(stop)
+  return progress
 }
