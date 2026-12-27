@@ -571,6 +571,20 @@ test("collects skill IDs invoked in the active turn and sorts active rows first"
   ]
   expect([...extractInvokingSkillIDs(activeMessages)].sort()).toEqual(["alpha", "done", "zeta"])
   expect([...extractInvokingSkillIDs([...activeMessages, { type: "idle" }])]).toEqual([])
+  // Trailing metadata after idle (e.g. model switch, system notice) must not keep a finished turn active.
+  expect([...extractInvokingSkillIDs([
+    ...activeMessages,
+    { type: "idle" },
+    { type: "model-switched", model: { id: "next" } },
+    { type: "system", text: "notice" },
+  ])]).toEqual([])
+  // A new assistant activity after idle starts an active turn again.
+  expect([...extractInvokingSkillIDs([
+    ...activeMessages,
+    { type: "idle" },
+    { type: "model-switched", model: { id: "next" } },
+    completed("resumed"),
+  ])].sort()).toEqual(["resumed"])
 
   const skills = [
     { id: "alpha", name: "alpha", content: "", modelVisible: true },

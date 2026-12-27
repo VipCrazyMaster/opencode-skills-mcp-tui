@@ -598,8 +598,6 @@ function extractMessageInvokingSkills(message) {
 }
 function extractInvokingSkillIDs(messages) {
   const list = messages;
-  if (list.at(-1)?.type === "idle")
-    return new Set;
   let start = -1;
   for (let index = list.length - 1;index >= 0; index--) {
     if (list[index]?.type === "user") {
@@ -609,8 +607,24 @@ function extractInvokingSkillIDs(messages) {
   }
   if (start < 0)
     return new Set;
+  let active = false;
+  for (let index = list.length - 1;index >= 0; index--) {
+    const type = list[index]?.type;
+    if (type === "idle")
+      break;
+    if (type === "assistant") {
+      active = true;
+      break;
+    }
+  }
+  if (!active)
+    return new Set;
   const ids = new Set;
   for (let index = start;index < list.length; index++) {
+    if (list[index]?.type === "idle") {
+      ids.clear();
+      continue;
+    }
     const message = list[index];
     for (const id of extractMessageSkillLoads(message))
       ids.add(id);
@@ -1801,7 +1815,7 @@ function extractSubagentSessionIDs(messages) {
 }
 
 // src/version.ts
-var PLUGIN_VERSION_LABEL = "v1.1.4";
+var PLUGIN_VERSION_LABEL = "v1.1.5";
 
 // src/components/skills-dialog.tsx
 var OPTIONS = [{

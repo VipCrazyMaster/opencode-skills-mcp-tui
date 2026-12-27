@@ -320,7 +320,6 @@ export function extractMessageInvokingSkills(message: unknown): string[] {
  */
 export function extractInvokingSkillIDs(messages: readonly unknown[]): Set<string> {
   const list = messages as readonly any[]
-  if (list.at(-1)?.type === "idle") return new Set()
   let start = -1
   for (let index = list.length - 1; index >= 0; index--) {
     if (list[index]?.type === "user") {
@@ -329,8 +328,26 @@ export function extractInvokingSkillIDs(messages: readonly unknown[]): Set<strin
     }
   }
   if (start < 0) return new Set()
+  // Only turn-activity messages decide whether the turn is still running.
+  // Metadata events (`model-switched`, `system` notices, `synthetic` results)
+  // can trail an `idle` marker, while a later `assistant` message starts
+  // activity again without a new user message.
+  let active = false
+  for (let index = list.length - 1; index >= 0; index--) {
+    const type = list[index]?.type
+    if (type === "idle") break
+    if (type === "assistant") {
+      active = true
+      break
+    }
+  }
+  if (!active) return new Set()
   const ids = new Set<string>()
   for (let index = start; index < list.length; index++) {
+    if (list[index]?.type === "idle") {
+      ids.clear()
+      continue
+    }
     const message = list[index]
     for (const id of extractMessageSkillLoads(message)) ids.add(id)
     for (const id of extractMessageInvokingSkills(message)) ids.add(id)
