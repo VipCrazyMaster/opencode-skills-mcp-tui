@@ -245,7 +245,7 @@ export default definePlugin({
     }
     const [ui, mutateUI] = ctx.storage.memory<SidebarMemoryState>("prefs", {
       initial: {
-        collapsed: true, activeTab: "mcp", switch: "on", scope: "model", visibleSkills: 10,
+        collapsed: false, activeTab: "mcp", switch: "on", scope: "model", visibleSkills: 10,
         preview: "left-click", mention: "right-click", token: "listing", state: "on",
         filters: { ...DEFAULT_MANAGER_FILTERS },
       },

@@ -3567,7 +3567,7 @@ test.each(["left-click", "middle-click", "right-click", "off"] as const)("sideba
 test("production defaults start collapsed on MCP; expanded SKILL shows only ten skills until expanded", async () => {
   const ids = ["skilla", "skillb", "skillc", "skilld", "skille", "skillf", "skillg", "skillh", "skilli", "skillj", "skillk", "skilll"]
   const skills = ids.map((id) => ({ id, name: id, description: id, content: "# " + id }))
-  const production = makeContext({ useProductionDefaults: true, skills: () => skills })
+  const production = makeContext({ useProductionDefaults: true, skills: () => skills, prefs: { collapsed: true, activeTab: "mcp" } })
   await withPanel(production, async (view) => {
     await view.waitForFrame((frame) => frame.includes("▶") && frame.includes("MCP  0") && frame.includes("SKILL  12"))
     expect(cell(view, "mcp-skill-bar.toggle")).toBe("▶")
@@ -6269,6 +6269,7 @@ test("palette tab commands expand a production-default collapsed sidebar and swi
   const context = makeContext({
     useProductionDefaults: true,
     skills: () => [{ id: "one", name: "One", description: "One" }],
+    prefs: { collapsed: true, activeTab: "mcp" },
   })
   await withSider(context, async (view, host) => {
     await view.waitForFrame((frame) => frame.includes("▶") && frame.includes("MCP  0"))
@@ -7058,10 +7059,10 @@ test("Settings page shows the plugin version row while other manager pages hide 
     host.open()
     await view.waitForFrame((frame) => frame.includes("Show sidebar") && frame.includes("Display scope"))
     const version = nodeOf(view, "manager-dialog.version")
-    expect(cell(view, "manager-dialog.version")).toBe("v1.1.5")
+    expect(cell(view, "manager-dialog.version")).toBe("v1.1.6")
     expect(version.height).toBe(1)
     expect(version.y).toBeLessThan(nodeOf(view, "manager-dialog.footer").y)
-    const versionSpan = view.captureSpans().lines[version.y].spans.find((span) => span.text.includes("v1.1.5"))!
+    const versionSpan = view.captureSpans().lines[version.y].spans.find((span) => span.text.includes("v1.1.6"))!
     expect(versionSpan.fg.equals(context.theme.text.muted)).toBe(true)
     for (const key of ["switch", "scope", "visibleSkills", "preview", "mention"]) {
       expect(nodeOf(view, `skills-sider.${key}`)).toBeDefined()
@@ -7071,7 +7072,7 @@ test("Settings page shows the plugin version row while other manager pages hide 
     for (let index = 0; index < 5; index++) view.mockInput.pressArrow("down")
     await view.waitForFrame((frame) => frame.includes("Show sidebar"))
     expect(nodeOf(view, "skills-sider.switch").backgroundColor.equals(context.theme.surface("dialog").background.action.primary.focused)).toBe(true)
-    expect(cell(view, "manager-dialog.version")).toBe("v1.1.5")
+    expect(cell(view, "manager-dialog.version")).toBe("v1.1.6")
 
     for (const page of ["mcp", "skill", "filter"] as const) {
       await clickNode(view, `manager-dialog.nav.${page}`)
@@ -7080,7 +7081,7 @@ test("Settings page shows the plugin version row while other manager pages hide 
     }
     await clickNode(view, "manager-dialog.nav.settings")
     await view.waitForFrame((frame) => frame.includes("Show sidebar") && frame.includes("Display scope"))
-    expect(cell(view, "manager-dialog.version")).toBe("v1.1.5")
+    expect(cell(view, "manager-dialog.version")).toBe("v1.1.6")
   })
 })
 

@@ -1815,7 +1815,7 @@ function extractSubagentSessionIDs(messages) {
 }
 
 // src/version.ts
-var PLUGIN_VERSION_LABEL = "v1.1.5";
+var PLUGIN_VERSION_LABEL = "v1.1.6";
 
 // src/components/skills-dialog.tsx
 var OPTIONS = [{
@@ -4745,7 +4745,7 @@ var tui_default = definePlugin({
     const pendingAdminResolvers = new Map;
     const [ui, mutateUI] = ctx.storage.memory("prefs", {
       initial: {
-        collapsed: true,
+        collapsed: false,
         activeTab: "mcp",
         switch: "on",
         scope: "model",
