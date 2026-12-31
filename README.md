@@ -1,3 +1,7 @@
+> [!IMPORTANT]
+> **已迁移 / Moved:** 本仓库已停止维护并归档，后续开发、发布与问题反馈统一迁移到 [opencode-plugin-suite](https://github.com/VipCrazyMaster/opencode-plugin-suite) 的 `packages/skills-mcp`。
+> This repository is retired and archived; active development moved to [https://github.com/VipCrazyMaster/opencode-plugin-suite](https://github.com/VipCrazyMaster/opencode-plugin-suite) under `packages/skills-mcp`.
+
 # 🧩 opencode-skills-mcp-tui
 
 <p align="center">

@@ -7,12 +7,13 @@
   "author": "VipCrazyMaster",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/VipCrazyMaster/opencode-skills-mcp-tui.git"
+    "url": "git+https://github.com/VipCrazyMaster/opencode-plugin-suite.git",
+    "directory": "packages/skills-mcp"
   },
   "bugs": {
-    "url": "https://github.com/VipCrazyMaster/opencode-skills-mcp-tui/issues"
+    "url": "https://github.com/VipCrazyMaster/opencode-plugin-suite/issues"
   },
-  "homepage": "https://github.com/VipCrazyMaster/opencode-skills-mcp-tui#readme",
+  "homepage": "https://github.com/VipCrazyMaster/opencode-plugin-suite/tree/main/packages/skills-mcp#readme",
   "keywords": [
     "opencode",
     "opencode-plugin",
